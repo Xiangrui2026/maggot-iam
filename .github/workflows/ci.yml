@@ -71,20 +71,31 @@ jobs:
           docker network create maggot-iam-ingress
           export IAM_INGRESS_SUBNET=$(docker network inspect maggot-iam-ingress --format '{{(index .IPAM.Config 0).Subnet}}')
           compose() { docker compose -p maggot-iam-ci -f compose.prod.yaml "$@"; }
+          phase='Validate Compose'
           cleanup() {
             result=$?
-            if (( result )); then compose ps --all; compose logs --no-color --tail 30; fi
+            if (( result )); then
+              states=$(compose ps --all --format '{{.Service}}={{.State}}/{{.Health}}' | paste -sd ',')
+              printf '::error title=Production Compose::%s failed (exit %s). Services: %s\n' "$phase" "$result" "$states"
+              compose logs --no-color --tail 30 || true
+            fi
             compose down --volumes
             docker network rm maggot-iam-ingress
           }
           trap cleanup EXIT
           compose config --quiet
+          phase='Start Compose and wait for health checks'
           docker pull postgres:17
           compose up --pull never --detach --wait --wait-timeout 240
-          compose exec -T iam curl -fsS http://localhost:3000/ | grep -q 'Maggot IAM'
-          compose exec -T iam curl -fsS -H 'X-Forwarded-Proto: https' -H "X-Forwarded-Host: $IAM_SITE" \
-            'http://maggot-iam-keycloak:8080/identity/realms/maggot-iam/.well-known/openid-configuration' \
-            | jq -e --arg issuer "https://$IAM_SITE/identity/realms/maggot-iam" '.issuer == $issuer'
+          phase='Read IAM portal'
+          portal=$(compose exec -T iam curl -fsS http://127.0.0.1:3000/)
+          [[ $portal == *'Maggot IAM'* ]]
+          phase='Read the Keycloak discovery document'
+          metadata=$(compose exec -T iam curl -fsS -H 'X-Forwarded-Proto: https' -H 'X-Forwarded-Port: 443' \
+            -H "X-Forwarded-Host: $IAM_SITE" 'http://maggot-iam-keycloak:8080/identity/realms/maggot-iam/.well-known/openid-configuration')
+          issuer=$(jq -er .issuer <<< "$metadata")
+          phase="Check the public issuer ($issuer)"
+          [[ $issuer == "https://$IAM_SITE/identity/realms/maggot-iam" ]]
       - name: Publish images and first-deployment archive
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

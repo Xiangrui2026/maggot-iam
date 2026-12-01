@@ -64,7 +64,7 @@ compose=(docker compose --project-name maggot-iam --env-file "$env_file" -f "$re
 docker pull --quiet postgres:17
 "${compose[@]}" up --pull never --detach --wait --wait-timeout 220
 "${compose[@]}" exec -T iam curl -fsS http://127.0.0.1:3000/health/live
-"${compose[@]}" exec -T iam curl -fsS -H 'X-Forwarded-Proto: https' -H "X-Forwarded-Host: $site" \
+"${compose[@]}" exec -T iam curl -fsS -H 'X-Forwarded-Proto: https' -H 'X-Forwarded-Port: 443' -H "X-Forwarded-Host: $site" \
     'http://maggot-iam-keycloak:8080/identity/realms/maggot-iam/.well-known/openid-configuration' \
     | jq -e --arg issuer "https://$site/identity/realms/maggot-iam" '.issuer == $issuer'
 
