@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore the Maggot IAM route after shared Caddy restarts
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

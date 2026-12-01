@@ -1,0 +1,101 @@
+name: CI and container release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: integration-test-only
+        ports: [5432:5432]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 12
+    env:
+      DATABASE_URL: postgres://postgres:integration-test-only@127.0.0.1/postgres
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt
+      - run: cargo +1.98.0 fmt --all -- --check
+      - run: cargo +1.98.0 test --locked policy_flow -- --ignored
+      - run: node --check web/admin.js
+
+  release:
+    if: github.event_name == 'push' && github.repository == 'Xiangrui2026/maggot-iam'
+    needs: test
+    runs-on: ubuntu-latest
+    concurrency:
+      group: production-images
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    env:
+      IMAGE_TAG: ${{ github.sha }}
+      REGISTRY_IMAGE: ghcr.io/xiangrui2026/maggot-iam
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build versioned images
+        run: |
+          set -euo pipefail
+          compose_sha=$(sha256sum compose.prod.yaml | cut -d ' ' -f 1)
+          docker build --platform linux/amd64 --tag "$REGISTRY_IMAGE:$IMAGE_TAG" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$IMAGE_TAG" \
+            --label "io.maggotiam.compose-sha256=$compose_sha" .
+          docker build --platform linux/amd64 -f Dockerfile.keycloak \
+            --tag "$REGISTRY_IMAGE-keycloak:$IMAGE_TAG" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$IMAGE_TAG" .
+      - name: Test production Compose
+        run: |
+          set -euo pipefail
+          export IAM_SITE=iam.ci.example.test
+          export POSTGRES_PASSWORD=$(openssl rand -hex 24)
+          export IAM_DB_PASSWORD=$(openssl rand -hex 24)
+          export KC_DB_PASSWORD=$(openssl rand -hex 24)
+          export IAM_WEB_CLIENT_SECRET=$(openssl rand -hex 32)
+          export KC_BOOTSTRAP_ADMIN_PASSWORD=$(openssl rand -hex 24)
+          export IAM_POSTGRES_INIT="$PWD/deploy/postgres-init.sh"
+          export IAM_REALM_FILE="$RUNNER_TEMP/maggot-iam-realm.json"
+          bash deploy/render-realm.sh keycloak/maggot-iam-realm.json "$IAM_SITE" > "$IAM_REALM_FILE"
+          chmod 644 "$IAM_REALM_FILE"
+          chmod 755 "$IAM_POSTGRES_INIT"
+          docker network create maggot-iam-ingress
+          export IAM_INGRESS_SUBNET=$(docker network inspect maggot-iam-ingress --format '{{(index .IPAM.Config 0).Subnet}}')
+          compose() { docker compose -p maggot-iam-ci -f compose.prod.yaml "$@"; }
+          cleanup() {
+            result=$?
+            if (( result )); then compose ps --all; compose logs --no-color --tail 30; fi
+            compose down --volumes
+            docker network rm maggot-iam-ingress
+          }
+          trap cleanup EXIT
+          compose config --quiet
+          docker pull postgres:17
+          compose up --pull never --detach --wait --wait-timeout 240
+          compose exec -T iam curl -fsS http://localhost:3000/ | grep -q 'Maggot IAM'
+          compose exec -T iam curl -fsS -H 'X-Forwarded-Proto: https' -H "X-Forwarded-Host: $IAM_SITE" \
+            'http://maggot-iam-keycloak:8080/identity/realms/maggot-iam/.well-known/openid-configuration' \
+            | jq -e --arg issuer "https://$IAM_SITE/identity/realms/maggot-iam" '.issuer == $issuer'
+      - name: Publish images and first-deployment archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$REGISTRY_IMAGE:$IMAGE_TAG"
+          docker push "$REGISTRY_IMAGE-keycloak:$IMAGE_TAG"
+          docker save "$REGISTRY_IMAGE:$IMAGE_TAG" "$REGISTRY_IMAGE-keycloak:$IMAGE_TAG" | gzip -1 > images.tar.gz
+          sha256sum images.tar.gz > images.tar.gz.sha256
+          gh release create "release-$IMAGE_TAG" images.tar.gz images.tar.gz.sha256 --target "$IMAGE_TAG" \
+            --title "Maggot IAM $IMAGE_TAG" --notes 'Validated linux/amd64 Compose deployment images.' --latest=false
+          docker tag "$REGISTRY_IMAGE:$IMAGE_TAG" "$REGISTRY_IMAGE:production"
+          docker push "$REGISTRY_IMAGE:production"

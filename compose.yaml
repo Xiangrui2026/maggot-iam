@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: maggot_iam
+      POSTGRES_USER: maggot_iam
+      POSTGRES_PASSWORD: ${IAM_DEV_DB_PASSWORD:?Set IAM_DEV_DB_PASSWORD}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - iam-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U maggot_iam -d maggot_iam"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    command: ["start-dev", "--import-realm", "--hostname=http://127.0.0.1:8080"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${IAM_DEV_KEYCLOAK_ADMIN:-keycloak-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${IAM_DEV_KEYCLOAK_PASSWORD:?Set IAM_DEV_KEYCLOAK_PASSWORD}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - iam-keycloak:/opt/keycloak/data
+      - ./keycloak/maggot-iam-realm.json:/opt/keycloak/data/import/maggot-iam-realm.json:ro
+
+volumes:
+  iam-postgres:
+  iam-keycloak:

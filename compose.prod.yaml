@@ -1,0 +1,111 @@
+services:
+  iam:
+    image: ghcr.io/xiangrui2026/maggot-iam:${IMAGE_TAG:?Set the published Git commit SHA}
+    platform: linux/amd64
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://maggot_iam:${IAM_DB_PASSWORD:?Set the IAM database password}@postgres/maggot_iam
+      IAM_LISTEN: 0.0.0.0:3000
+      IAM_OIDC_ISSUER: https://${IAM_SITE:?Set the IAM public hostname}/identity/realms/maggot-iam
+      IAM_WEB_ORIGIN: https://${IAM_SITE:?Set the IAM public hostname}
+      IAM_WEB_CLIENT_SECRET: ${IAM_WEB_CLIENT_SECRET:?Set the confidential web client secret}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 96m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health/live"]
+      interval: 15s
+      timeout: 4s
+      retries: 4
+    networks:
+      database:
+      ingress:
+        aliases: [maggot-iam-web]
+
+  keycloak:
+    image: ghcr.io/xiangrui2026/maggot-iam-keycloak:${IMAGE_TAG:?Set the published Git commit SHA}
+    platform: linux/amd64
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["start", "--optimized", "--import-realm"]
+    environment:
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KC_DB_PASSWORD:?Set the Keycloak database password}
+      KC_DB_POOL_INITIAL_SIZE: "1"
+      KC_DB_POOL_MIN_SIZE: "1"
+      KC_DB_POOL_MAX_SIZE: "4"
+      KC_HOSTNAME: https://${IAM_SITE:?Set the IAM public hostname}/identity
+      KC_HTTP_RELATIVE_PATH: /identity
+      KC_HTTP_ENABLED: "true"
+      KC_HTTP_MANAGEMENT_RELATIVE_PATH: /
+      KC_HTTP_MANAGEMENT_SCHEME: http
+      KC_PROXY_HEADERS: xforwarded
+      KC_PROXY_TRUSTED_ADDRESSES: ${IAM_INGRESS_SUBNET:?Set the ingress network subnet}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:-maggot-bootstrap}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?Set the initial Keycloak bootstrap password}
+      IAM_WEB_CLIENT_SECRET: ${IAM_WEB_CLIENT_SECRET:?Set the confidential web client secret}
+      JAVA_OPTS_KC_HEAP: -Xms80m -Xmx176m
+      JAVA_OPTS_APPEND: -XX:ActiveProcessorCount=2 -XX:MaxDirectMemorySize=32m
+    mem_limit: 448m
+    cpus: 1.0
+    volumes:
+      - type: bind
+        source: ${IAM_REALM_FILE:?Set the generated production realm path}
+        target: /opt/keycloak/data/import/maggot-iam-realm.json
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "bash -ec 'exec 3<>/dev/tcp/127.0.0.1/9000; printf \"GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3; read -r status <&3; [[ $$status == *\" 200 \"* ]]'"]
+      interval: 10s
+      timeout: 4s
+      retries: 10
+      start_period: 35s
+    networks:
+      database:
+      ingress:
+        aliases: [maggot-iam-keycloak]
+
+  postgres:
+    image: postgres:17
+    platform: linux/amd64
+    restart: unless-stopped
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "work_mem=2MB", "-c", "max_connections=24"]
+    environment:
+      POSTGRES_USER: maggot_postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a PostgreSQL bootstrap password}
+      POSTGRES_DB: postgres
+      IAM_DB_PASSWORD: ${IAM_DB_PASSWORD:?Set the IAM database password}
+      KC_DB_PASSWORD: ${KC_DB_PASSWORD:?Set the Keycloak database password}
+    mem_limit: 128m
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - type: bind
+        source: ${IAM_POSTGRES_INIT:?Set the PostgreSQL initialization script path}
+        target: /docker-entrypoint-initdb.d/10-maggot.sh
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 8
+    networks: [database]
+
+networks:
+  database:
+    internal: true
+  ingress:
+    external: true
+    name: maggot-iam-ingress
+
+volumes:
+  postgres-data:

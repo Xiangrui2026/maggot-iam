@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>我的账号 · Maggot IAM</title>
+  <link rel="stylesheet" href="/assets/site.css">
+</head>
+<body class="portal">
+  <header class="portal-header">
+    <a class="brand" href="/"><span class="mark" aria-hidden="true">M</span><span>Maggot IAM</span></a>
+    <a class="header-link" href="/admin">管理后台</a>
+  </header>
+  <main class="portal-main">
+    <section class="portal-card">
+      <h1>我的账号</h1>
+      <p>已登录为 <strong class="username">{{name}}</strong></p>
+      <div class="portal-actions">
+        {{security}}
+        <form method="post" action="/logout" class="logout-actions">
+          <input type="hidden" name="csrf" value="{{csrf}}">
+          <button class="button secondary" type="submit">退出当前应用</button>
+          <button class="text-button" type="submit" name="all" value="true">退出所有应用</button>
+        </form>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

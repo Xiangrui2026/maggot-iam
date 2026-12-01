@@ -1,0 +1,9 @@
+[Unit]
+Description=Maggot IAM route on the shared Stone Caddy ingress
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/maggot-iam/ingress.env
+ExecStart=/opt/maggot-iam/reconcile-ingress.sh

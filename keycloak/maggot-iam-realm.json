@@ -1,0 +1,132 @@
+{
+  "realm": "maggot-iam",
+  "displayName": "Maggot IAM",
+  "enabled": true,
+  "sslRequired": "external",
+  "registrationAllowed": true,
+  "registrationEmailAsUsername": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "bruteForceProtected": true,
+  "failureFactor": 5,
+  "passwordPolicy": "length(12)",
+  "internationalizationEnabled": true,
+  "supportedLocales": ["zh-CN", "en"],
+  "defaultLocale": "zh-CN",
+  "accessTokenLifespan": 300,
+  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionMaxLifespan": 28800,
+  "revokeRefreshToken": true,
+  "refreshTokenMaxReuse": 0,
+  "otpPolicyType": "totp",
+  "otpPolicyAlgorithm": "HmacSHA1",
+  "otpPolicyDigits": 6,
+  "otpPolicyPeriod": 30,
+  "otpPolicyLookAheadWindow": 1,
+  "attributes": {"acr.loa.map": "{\"1\":1,\"2\":2}"},
+  "browserFlow": "Maggot browser",
+  "authenticatorConfig": [
+    {"alias": "Maggot password level", "config": {"loa-condition-level": "1", "loa-max-age": "28800"}},
+    {"alias": "Maggot OTP level", "config": {"loa-condition-level": "2", "loa-max-age": "0"}}
+  ],
+  "authenticationFlows": [
+    {
+      "alias": "Maggot browser", "providerId": "basic-flow", "topLevel": true, "builtIn": false,
+      "authenticationExecutions": [
+        {"authenticator": "auth-cookie", "authenticatorFlow": false, "requirement": "ALTERNATIVE", "priority": 10},
+        {"flowAlias": "Maggot credentials", "authenticatorFlow": true, "requirement": "ALTERNATIVE", "priority": 20}
+      ]
+    },
+    {
+      "alias": "Maggot credentials", "providerId": "basic-flow", "topLevel": false, "builtIn": false,
+      "authenticationExecutions": [
+        {"flowAlias": "Maggot password", "authenticatorFlow": true, "requirement": "CONDITIONAL", "priority": 10},
+        {"flowAlias": "Maggot OTP", "authenticatorFlow": true, "requirement": "CONDITIONAL", "priority": 20}
+      ]
+    },
+    {
+      "alias": "Maggot password", "providerId": "basic-flow", "topLevel": false, "builtIn": false,
+      "authenticationExecutions": [
+        {"authenticator": "conditional-level-of-authentication", "authenticatorConfig": "Maggot password level", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 10},
+        {"authenticator": "auth-username-password-form", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 20}
+      ]
+    },
+    {
+      "alias": "Maggot OTP", "providerId": "basic-flow", "topLevel": false, "builtIn": false,
+      "authenticationExecutions": [
+        {"authenticator": "conditional-level-of-authentication", "authenticatorConfig": "Maggot OTP level", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 10},
+        {"authenticator": "auth-otp-form", "authenticatorFlow": false, "requirement": "REQUIRED", "userSetupAllowed": true, "priority": 20}
+      ]
+    }
+  ],
+  "requiredActions": [
+    {"alias": "CONFIGURE_TOTP", "name": "Configure OTP", "providerId": "CONFIGURE_TOTP", "enabled": true, "defaultAction": true, "priority": 10}
+  ],
+  "clients": [
+    {
+      "clientId": "maggot-web", "name": "Maggot IAM Web", "protocol": "openid-connect", "enabled": true,
+      "publicClient": true, "standardFlowEnabled": true, "implicitFlowEnabled": false, "directAccessGrantsEnabled": false, "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": ["http://127.0.0.1:3000/oidc/callback"],
+      "attributes": {"pkce.code.challenge.method": "S256", "post.logout.redirect.uris": "http://127.0.0.1:3000/", "backchannel.logout.session.required": "true"},
+      "defaultClientScopes": ["profile", "acr"], "optionalClientScopes": []
+    },
+    {
+      "clientId": "maggot-admin", "name": "Maggot IAM Management API Client", "protocol": "openid-connect", "enabled": true,
+      "publicClient": true, "standardFlowEnabled": true, "implicitFlowEnabled": false, "directAccessGrantsEnabled": false, "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": ["http://127.0.0.1:8800/callback"],
+      "attributes": {"pkce.code.challenge.method": "S256", "minimum.acr.value": "2"},
+      "defaultClientScopes": ["profile", "acr", "iam.admin"], "optionalClientScopes": []
+    },
+    {
+      "clientId": "maggot-admin-api", "protocol": "openid-connect", "enabled": true, "bearerOnly": true, "standardFlowEnabled": false
+    },
+    {
+      "clientId": "maggot-authz-api", "protocol": "openid-connect", "enabled": true, "bearerOnly": true, "standardFlowEnabled": false
+    },
+    {
+      "clientId": "shiku-authz-check", "name": "石库鉴权客户端", "protocol": "openid-connect", "enabled": true,
+      "publicClient": false, "standardFlowEnabled": false, "implicitFlowEnabled": false, "directAccessGrantsEnabled": false, "serviceAccountsEnabled": true,
+      "fullScopeAllowed": false,
+      "defaultClientScopes": ["authz.check"], "optionalClientScopes": ["authz.scopes.write"]
+    },
+    {
+      "clientId": "reports-authz-check", "name": "报表鉴权客户端", "protocol": "openid-connect", "enabled": true,
+      "publicClient": false, "standardFlowEnabled": false, "implicitFlowEnabled": false, "directAccessGrantsEnabled": false, "serviceAccountsEnabled": true,
+      "fullScopeAllowed": false,
+      "defaultClientScopes": ["authz.check"], "optionalClientScopes": []
+    }
+  ],
+  "clientScopes": [
+    {
+      "name": "profile", "protocol": "openid-connect", "attributes": {"include.in.token.scope": "true"},
+      "protocolMappers": [
+        {"name": "Preferred username", "protocol": "openid-connect", "protocolMapper": "oidc-usermodel-property-mapper",
+         "config": {"user.attribute": "username", "claim.name": "preferred_username", "jsonType.label": "String", "id.token.claim": "true", "access.token.claim": "true", "userinfo.token.claim": "true"}}
+      ]
+    },
+    {
+      "name": "acr", "protocol": "openid-connect", "attributes": {"include.in.token.scope": "false"},
+      "protocolMappers": [
+        {"name": "Authentication context", "protocol": "openid-connect", "protocolMapper": "oidc-acr-mapper",
+         "config": {"id.token.claim": "true", "access.token.claim": "true", "introspection.token.claim": "true"}}
+      ]
+    },
+    {
+      "name": "authz.check", "protocol": "openid-connect", "attributes": {"include.in.token.scope": "true"},
+      "protocolMappers": [
+        {"name": "Authorization API audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+         "config": {"included.client.audience": "maggot-authz-api", "id.token.claim": "false", "access.token.claim": "true"}}
+      ]
+    },
+    {"name": "authz.scopes.write", "protocol": "openid-connect", "attributes": {"include.in.token.scope": "true"}},
+    {
+      "name": "iam.admin", "protocol": "openid-connect", "attributes": {"include.in.token.scope": "true"},
+      "protocolMappers": [
+        {"name": "Management API audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+         "config": {"included.client.audience": "maggot-admin-api", "id.token.claim": "false", "access.token.claim": "true"}}
+      ]
+    }
+  ]
+}
