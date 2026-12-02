@@ -68,9 +68,22 @@ docker pull --quiet postgres:17
     'http://maggot-iam-keycloak:8080/identity/realms/maggot-iam/.well-known/openid-configuration' \
     | jq -e --arg issuer "https://$site/identity/realms/maggot-iam" '.issuer == $issuer'
 
+if [[ ! -f $deployment/.realm-optional-otp-v1 ]]; then
+    keycloak=$("${compose[@]}" ps --quiet keycloak)
+    address=$(docker inspect --format '{{(index .NetworkSettings.Networks "maggot-iam-ingress").IPAddress}}' "$keycloak")
+    python3 "$source_dir/deploy/enable-optional-otp.py" "$address" "$site" "$env_file" "$release/realm.json"
+    touch "$deployment/.realm-optional-otp-v1"
+fi
+
 printf 'IAM_SITE=%s\n' "$site" > "$deployment/ingress.env"
 install -m 0750 "$source_dir/deploy/reconcile-ingress.sh" "$deployment/reconcile-ingress.sh"
+install -m 0750 "$source_dir/deploy/deploy-promoted-release.sh" "$deployment/deploy-promoted-release.sh"
 install -m 0644 "$source_dir/deploy/maggot-iam-ingress."{service,timer} /etc/systemd/system/
+install -m 0644 "$source_dir/deploy/maggot-iam-deploy."{service,timer} /etc/systemd/system/
 systemctl daemon-reload
+if [[ ${IAM_VERIFY_PUBLIC:-0} == 1 ]]; then
+    systemctl start maggot-iam-ingress.service
+    curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 4 --max-time 8 "https://$site/health/ready"
+fi
 printf '%s\n' "$revision" > "$deployment/.current.new"
 mv -fT -- "$deployment/.current.new" "$deployment/current"

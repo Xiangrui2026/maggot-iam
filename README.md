@@ -108,7 +108,7 @@ cargo run --locked -- bootstrap-platform-admin '替换为用户 ID'
 
 ### 同一 VPS 上的生产部署
 
-`main` 上的 GitHub Actions 通过测试后发布按提交 SHA 标记的 Rust 与 Keycloak 镜像。首次获取 GHCR 镜像有权限限制时，可校验同版本 GitHub Release 的镜像归档后加载。使用该版本的代码，在石库的 Linux VPS 上执行：
+`main` 上的 GitHub Actions 通过测试和 Compose 验证后发布按提交 SHA 标记的 Rust 与 Keycloak 镜像，并在 GHCR 更新 `production` 标签。服务器每两分钟检查这个标签，核对镜像对应的 Git 提交和 Compose 文件，按提交版本部署，并检查公网就绪状态。首次获取 GHCR 镜像有权限限制时，可校验同版本 GitHub Release 的镜像归档后加载。首次配置服务器时，使用已发布版本的代码执行下列命令。服务器需安装 Docker Compose、Git、Python 3.10 或更新版本、jq 和 curl。
 
 ```bash
 sudo bash deploy/install-release.sh "$(git rev-parse HEAD)" iam.shitpool.click
@@ -122,13 +122,16 @@ sudo bash deploy/install-release.sh "$(git rev-parse HEAD)" iam.shitpool.click
 sudo systemctl enable --now maggot-iam-ingress.timer
 sudo systemctl start maggot-iam-ingress.service
 curl --fail --retry 8 --retry-delay 5 https://iam.shitpool.click/health/ready
+sudo systemctl enable --now maggot-iam-deploy.timer
 ```
+
+用 `journalctl -u maggot-iam-deploy.service` 查看发布日志，`/opt/maggot-iam/current` 记录最后验证通过的版本。
 
 入口同步预留独立的 Caddy 路由 ID，在石库的 Caddy 重建后恢复 IAM 路由。Keycloak 的管理路径由入口限制为内部使用。首次注册一位平台管理员后，从 Keycloak 内部管理接口取得该账号的 OIDC `sub`，在 `maggot-iam` 项目的运行容器内执行 `maggot-iam bootstrap-platform-admin <sub>`。开发预览账号与生产账号分别管理。 [Docker Compose 生产部署](https://docs.docker.com/compose/how-tos/production/) · [Keycloak 反向代理配置](https://www.keycloak.org/server/reverseproxy)
 
 #### 已有 Keycloak Realm 的升级
 
-Keycloak 启动时跳过已存在的 Realm。现有实例升级前，在 Keycloak 的认证设置中关闭 `CONFIGURE_TOTP` 的默认动作并保留启用状态。确保 `UPDATE_PASSWORD`、`UPDATE_EMAIL`、`VERIFY_EMAIL` 和 `delete_credential` 已注册并启用，且均未设为默认动作。将用户资料中的 `firstName`、`lastName` 和 `email` 设置为可选。按 [新版 Realm](keycloak/maggot-iam-realm.json) 在 `Maggot credentials` 下新增 `Maggot enrolled OTP` 条件流程，放在管理员 LoA 2 分支之后。保留原有签名密钥、账号凭据和管理设置。已有账号被单独分配的必做动作仍按账号处理。 [Keycloak Realm 导入](https://www.keycloak.org/server/importExport) · [Keycloak 认证流程](https://www.keycloak.org/docs/latest/server_admin/)
+Keycloak 启动时跳过已存在的 Realm。升级时，部署脚本通过内部管理接口添加已经配置 2FA 的用户所需的 OTP 步骤，保留管理员 LoA 2 分支和原有账号、签名密钥，并启用密码、邮箱及 2FA 自助管理所需的操作。姓名和邮箱改为可选。已有账号被单独分配的必做动作仍按账号处理。 [Keycloak Realm 导入](https://www.keycloak.org/server/importExport) · [Keycloak 认证流程](https://www.keycloak.org/docs/latest/server_admin/)
 
 ## 验证
 

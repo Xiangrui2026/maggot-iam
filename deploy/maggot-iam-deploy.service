@@ -1,0 +1,11 @@
+[Unit]
+Description=Deploy the GitHub Actions production release of Maggot IAM
+Wants=network-online.target
+Requires=docker.service
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/maggot-iam/ingress.env
+ExecStart=/opt/maggot-iam/deploy-promoted-release.sh
+TimeoutStartSec=20min
