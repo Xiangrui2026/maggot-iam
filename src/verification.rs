@@ -1,7 +1,7 @@
 use axum::{
     Form, Json, Router,
     body::{Body, to_bytes},
-    http::{HeaderMap, Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -501,7 +501,7 @@ async fn abac_policy_flow(db: PgPool) {
         .await
         .unwrap();
     let app = router(AppState {
-        db,
+        db: db.clone(),
         oidc: OidcVerifier::new(idp.issuer.clone(), true).unwrap(),
         admin_audience: ADMIN_AUD.into(),
         admin_client: ADMIN_CLIENT.into(),
@@ -529,12 +529,69 @@ async fn abac_policy_flow(db: PgPool) {
         json!({"operation":"register_principal","id":principal,"kind":"user","identity":{"issuer":idp.issuer,"subject":"reader"}}),
         json!({"operation":"register_principal","id":admin_principal,"kind":"user","identity":{"issuer":idp.issuer,"subject":"operator"}}),
         json!({"operation":"put_attribute","appId":"shiku","source":"subject","key":"clearance","valueType":"number"}),
+        json!({"operation":"put_attribute","appId":"shiku","source":"subject","key":"shitpool_admin","valueType":"boolean"}),
         json!({"operation":"put_attribute","appId":"shiku","source":"resource","key":"published","valueType":"boolean"}),
         json!({"operation":"put_policy","appId":"shiku","key":"read-published","permission":"shiku:sample.read","enabled":true,
             "conditions":[{"source":"subject","key":"clearance","op":"gte","value":3},{"source":"resource","key":"published","op":"eq","value":true}]}),
     ] {
         command(&app, &operator, input, ok).await;
     }
+    let path = "/v1/authorization/check-subject-attribute";
+    let lookup =
+        json!({"subject":{"issuer":idp.issuer,"subject":"operator"},"key":"shitpool_admin"});
+    let (status, result) = request(&app, "POST", path, &service, lookup.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["allowed"], false);
+    assert_eq!(
+        request(&app, "POST", path, &operator, lookup.clone())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    for (value, allowed) in [
+        (json!(true), true),
+        (json!(false), false),
+        (Value::Null, false),
+    ] {
+        command(&app, &operator, json!({"operation":"put_subject_attribute","appId":"shiku","principalId":admin_principal,"key":"shitpool_admin","value":value}), ok).await;
+        let (status, result) = request(&app, "POST", path, &service, lookup.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["allowed"], allowed);
+    }
+    let avatar_path = "/v1/authorization/subject-avatar";
+    let target = json!({"subject":{"issuer":idp.issuer,"subject":"reader"}});
+    assert_eq!(
+        request(&app, "POST", avatar_path, &service, target.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let profile_reader = idp.token(
+        "client-user",
+        "shiku-query",
+        QUERY_AUD,
+        "authz.avatar.read",
+        "1",
+    );
+    assert_eq!(
+        request(&app, "POST", avatar_path, &profile_reader, target.clone())
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    sqlx::query("INSERT INTO account_profiles (principal_id, avatar_png) VALUES ($1, decode('89504e470d0a1a0a','hex'))")
+        .bind(principal)
+        .execute(&db).await.unwrap();
+    let response: Request<Body> = Request::builder()
+        .method("POST")
+        .uri(avatar_path)
+        .header(header::AUTHORIZATION, format!("Bearer {profile_reader}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(target.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(response).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
     let mut read = json!({"subject":{"issuer":idp.issuer,"subject":"reader"},"permission":"shiku:sample.read",
         "target":{"type":"sample","id":"sample-42"},"resourceAttributes":{"published":true}});
     decision(&app, &service, read.clone(), false).await;

@@ -1,7 +1,8 @@
 use axum::{
     Json, Router,
     extract::{FromRequestParts, State},
-    http::{StatusCode, request::Parts},
+    http::{StatusCode, header, request::Parts},
+    response::{IntoResponse, Response},
     routing::{post, put},
 };
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,11 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/authorization/check", post(check))
         .route("/v1/authorization/batch-check", post(batch_check))
+        .route(
+            "/v1/authorization/check-subject-attribute",
+            post(check_subject_attribute),
+        )
+        .route("/v1/authorization/subject-avatar", post(subject_avatar))
         .route("/v1/authorization/scopes", put(change_scope))
 }
 
@@ -54,6 +60,19 @@ struct BatchCheck {
     subject: Identity,
     org_id: Option<String>,
     checks: Vec<CheckItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubjectAttributeCheck {
+    subject: Identity,
+    key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubjectAvatar {
+    subject: Identity,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -119,6 +138,89 @@ async fn batch_check(
     )
     .await?;
     Ok(([("cache-control", "no-store")], Json(decisions)))
+}
+
+async fn check_subject_attribute(
+    State(state): State<AppState>,
+    QueryActor(actor): QueryActor,
+    ApiJson(input): ApiJson<SubjectAttributeCheck>,
+) -> Result<([(&'static str, &'static str); 1], Json<Decision>), ApiError> {
+    if !actor.has_scope("authz.check") {
+        return Err(ApiError::Forbidden);
+    }
+    input.subject.validate()?;
+    slug(&input.key)?;
+    // A strict boolean attribute check never uses the platform-admin policy shortcut.
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM identity_links link
+             JOIN principals principal ON principal.id = link.principal_id AND principal.enabled AND principal.kind = 'user'
+             JOIN subject_attributes attr ON attr.principal_id = principal.id AND attr.app_id = caller.app_id
+             JOIN attribute_definitions def ON def.app_id = attr.app_id AND def.source = 'subject' AND def.key = attr.key
+             WHERE link.issuer = $4 AND link.subject = $5 AND attr.key = $6
+               AND def.value_type = 'boolean' AND attr.value = 'true'::jsonb
+         ) FROM (SELECT iam_abac_client($1, $2, $3) AS app_id) caller
+         WHERE caller.app_id IS NOT NULL",
+    )
+    .bind(&actor.identity.issuer)
+    .bind(&actor.client_id)
+    .bind(&actor.identity.subject)
+    .bind(&input.subject.issuer)
+    .bind(&input.subject.subject)
+    .bind(&input.key)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::Forbidden)?;
+    Ok((
+        [("cache-control", "no-store")],
+        Json(Decision {
+            allowed,
+            decision_id: Uuid::new_v4(),
+        }),
+    ))
+}
+
+async fn subject_avatar(
+    State(state): State<AppState>,
+    QueryActor(actor): QueryActor,
+    ApiJson(input): ApiJson<SubjectAvatar>,
+) -> Result<Response, ApiError> {
+    if !actor.has_scope("authz.avatar.read") {
+        return Err(ApiError::Forbidden);
+    }
+    input.subject.validate()?;
+    let avatar: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT profile.avatar_png
+         FROM (SELECT iam_abac_client($1, $2, $3) AS app_id) caller
+         LEFT JOIN identity_links AS link ON link.issuer = $4 AND link.subject = $5
+         LEFT JOIN principals AS principal ON principal.id = link.principal_id AND principal.enabled AND principal.kind = 'user'
+         LEFT JOIN account_profiles AS profile ON profile.principal_id = principal.id
+         WHERE caller.app_id IS NOT NULL",
+    )
+    .bind(&actor.identity.issuer)
+    .bind(&actor.client_id)
+    .bind(&actor.identity.subject)
+    .bind(&input.subject.issuer)
+    .bind(&input.subject.subject)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::Forbidden)?;
+    Ok(match avatar {
+        Some(png) => (
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            png,
+        )
+            .into_response(),
+        None => (
+            StatusCode::NO_CONTENT,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response(),
+    })
 }
 
 async fn evaluate(

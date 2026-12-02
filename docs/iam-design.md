@@ -54,6 +54,8 @@ IAM 先核对服务令牌受众、调用方、服务账号身份和所属应用�
 
 - `POST /v1/authorization/check` 保留 `subject`、`permission`、`target` 和 `{allowed, decisionId}`。ABAC 模式下 `orgId` 可省略，可加 `resourceAttributes`。
 - `POST /v1/authorization/batch-check` 保持输入顺序。每个 `checks` 项可单独携带 `resourceAttributes`。
+- `POST /v1/authorization/check-subject-attribute` 接收 `{subject:{issuer,subject},key}`。已登记的 ABAC 鉴权客户端可检查所属应用的布尔主体属性。仅启用的用户主体被明确赋值为 JSON `true` 时返回 `allowed:true`，平台管理员也适用这项检查。
+- `POST /v1/authorization/subject-avatar` 接收 `{subject:{issuer,subject}}`，要求已登记的 ABAC 鉴权客户端及单独的 `authz.avatar.read` 令牌 scope。应用后端从当前已验证会话取得主体。返回该用户头像 PNG 或 `204`。
 - `PUT /v1/authorization/scopes` 继续支持 `scope` 和 `archived`。应用可用它永久封存资源 ID。普通资源可直接由可信业务端提供，无需逐条预登记。
 - 既有的组织数据及授权接口保留用于兼容。已经开通的客户端继续执行原来的规则。迁移前按旧权限建立 ABAC 规则并对照验证，再用 `put_query_client` 省略 `organizations`，为该客户端切换到 ABAC。可以先用独立客户端做并行验证。迁移过程不会跨组织自动合并历史授权。
 
