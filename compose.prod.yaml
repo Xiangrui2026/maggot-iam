@@ -42,9 +42,7 @@ services:
       KC_DB_POOL_MIN_SIZE: "1"
       KC_DB_POOL_MAX_SIZE: "4"
       KC_HOSTNAME: https://${IAM_SITE:?Set the IAM public hostname}/identity
-      KC_HTTP_RELATIVE_PATH: /identity
       KC_HTTP_ENABLED: "true"
-      KC_HTTP_MANAGEMENT_RELATIVE_PATH: /
       KC_HTTP_MANAGEMENT_SCHEME: http
       KC_PROXY_HEADERS: xforwarded
       KC_PROXY_TRUSTED_ADDRESSES: ${IAM_INGRESS_SUBNET:?Set the ingress network subnet}
