@@ -7,7 +7,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
 
-def migrate(address, site, settings_file, realm_file):
+def realm_admin(address, site, settings_file):
     address = ip_address(address)
     host = f"[{address}]" if address.version == 6 else str(address)
     base = f"http://{host}:8080/identity"
@@ -34,7 +34,7 @@ def migrate(address, site, settings_file, realm_file):
         return request(method, "/admin/realms/maggot-iam" + path, body)
 
     settings = dict(
-        line.split("=", 1) for line in Path(settings_file).read_text().splitlines()
+        line.split("=", 1) for line in Path(settings_file).read_text(encoding="utf-8").splitlines()
         if line and not line.startswith("#") and "=" in line
     )
     token = request(
@@ -48,8 +48,10 @@ def migrate(address, site, settings_file, realm_file):
         "application/x-www-form-urlencoded",
     )
     headers["Authorization"] = "Bearer " + token["access_token"]
+    return admin
 
-    realm = json.loads(Path(realm_file).read_text())
+
+def enable_optional_otp(admin, realm):
     flows = {flow["alias"]: flow for flow in realm["authenticationFlows"]}
     parent = "Maggot credentials"
     child = "Maggot enrolled OTP"
@@ -121,5 +123,32 @@ def migrate(address, site, settings_file, realm_file):
     print("Keycloak self-service actions and optional OTP are configured.")
 
 
+def configure_account_console(admin, realm):
+    desired = next(client for client in realm["clients"] if client["clientId"] == "account-console")
+    clients = admin("GET", "/clients?" + urlencode({"clientId": desired["clientId"]}))
+    client, = (client for client in clients if client["clientId"] == desired["clientId"])
+    path = f"/clients/{client['id']}"
+    if client["fullScopeAllowed"]:
+        raise RuntimeError("Account console must restrict its token to the mapped client roles")
+
+    mapper_path = path + "/protocol-mappers/models"
+    mappers = {row["name"]: row for row in admin("GET", mapper_path)}
+    for expected in desired["protocolMappers"]:
+        current = mappers.get(expected["name"])
+        if current is None:
+            admin("POST", mapper_path, expected)
+        elif any(current.get(key) != value for key, value in expected.items()):
+            admin("PUT", f"{mapper_path}/{current['id']}", current | expected)
+
+    scopes = {row["name"]: row["id"] for row in admin("GET", "/client-scopes")}
+    default_scopes = {row["name"] for row in admin("GET", path + "/default-client-scopes")}
+    for name in set(desired["defaultClientScopes"]) - default_scopes:
+        admin("PUT", f"{path}/default-client-scopes/{scopes[name]}")
+    print("Keycloak account console access tokens include self-service account roles.")
+
+
 if __name__ == "__main__":
-    migrate(*sys.argv[1:])
+    operation, address, site, settings_file, realm_file = sys.argv[1:]
+    configure = {"optional-otp": enable_optional_otp, "account-console": configure_account_console}[operation]
+    realm = json.loads(Path(realm_file).read_text(encoding="utf-8"))
+    configure(realm_admin(address, site, settings_file), realm)

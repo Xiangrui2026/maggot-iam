@@ -68,12 +68,16 @@ docker pull --quiet postgres:17
     'http://maggot-iam-keycloak:8080/identity/realms/maggot-iam/.well-known/openid-configuration' \
     | jq -e --arg issuer "https://$site/identity/realms/maggot-iam" '.issuer == $issuer'
 
-if [[ ! -f $deployment/.realm-optional-otp-v1 ]]; then
+for operation in optional-otp account-console; do
+    marker="$deployment/.realm-$operation-v1"
+    if [[ -f $marker ]]; then
+        continue
+    fi
     keycloak=$("${compose[@]}" ps --quiet keycloak)
     address=$(docker inspect --format '{{(index .NetworkSettings.Networks "maggot-iam-ingress").IPAddress}}' "$keycloak")
-    python3 "$source_dir/deploy/enable-optional-otp.py" "$address" "$site" "$env_file" "$release/realm.json"
-    touch "$deployment/.realm-optional-otp-v1"
-fi
+    python3 "$source_dir/deploy/configure-keycloak.py" "$operation" "$address" "$site" "$env_file" "$release/realm.json"
+    touch "$marker"
+done
 
 printf 'IAM_SITE=%s\n' "$site" > "$deployment/ingress.env"
 install -m 0750 "$source_dir/deploy/reconcile-ingress.sh" "$deployment/reconcile-ingress.sh"

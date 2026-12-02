@@ -89,6 +89,26 @@
   ],
   "clients": [
     {
+      "clientId": "account", "name": "${client_account}", "protocol": "openid-connect", "enabled": true,
+      "publicClient": true, "standardFlowEnabled": true, "implicitFlowEnabled": false, "directAccessGrantsEnabled": false, "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "rootUrl": "${authBaseUrl}", "baseUrl": "/realms/maggot-iam/account/", "redirectUris": ["/realms/maggot-iam/account/*"],
+      "attributes": {"post.logout.redirect.uris": "+"}, "defaultClientScopes": [], "optionalClientScopes": []
+    },
+    {
+      "clientId": "account-console", "name": "${client_account-console}", "protocol": "openid-connect", "enabled": true,
+      "publicClient": true, "standardFlowEnabled": true, "implicitFlowEnabled": false, "directAccessGrantsEnabled": false, "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "rootUrl": "${authBaseUrl}", "baseUrl": "/realms/maggot-iam/account/", "redirectUris": ["/realms/maggot-iam/account/*"],
+      "attributes": {"pkce.code.challenge.method": "S256", "post.logout.redirect.uris": "+"},
+      "defaultClientScopes": ["acr"], "optionalClientScopes": [],
+      "protocolMappers": [
+        {"name": "audience resolve", "protocol": "openid-connect", "protocolMapper": "oidc-audience-resolve-mapper", "config": {}},
+        {"name": "Self-service account roles", "protocol": "openid-connect", "protocolMapper": "oidc-usermodel-client-role-mapper",
+         "config": {"usermodel.clientRoleMapping.clientId": "account", "claim.name": "resource_access.account.roles", "multivalued": "true", "jsonType.label": "String", "access.token.claim": "true", "introspection.token.claim": "true"}}
+      ]
+    },
+    {
       "clientId": "maggot-web", "name": "Maggot IAM Web", "protocol": "openid-connect", "enabled": true,
       "publicClient": true, "standardFlowEnabled": true, "implicitFlowEnabled": false, "directAccessGrantsEnabled": false, "serviceAccountsEnabled": false,
       "fullScopeAllowed": false,
@@ -123,6 +143,18 @@
       "defaultClientScopes": ["authz.check"], "optionalClientScopes": []
     }
   ],
+  "defaultRole": {"name": "default-roles-maggot-iam", "composite": true},
+  "roles": {
+    "realm": [
+      {"name": "default-roles-maggot-iam", "composite": true, "composites": {"client": {"account": ["manage-account", "view-profile"]}}}
+    ],
+    "client": {"account": [
+      {"name": "manage-account", "composite": true, "composites": {"client": {"account": ["manage-account-links"]}}},
+      {"name": "manage-account-links"}, {"name": "view-profile"}, {"name": "view-groups"}, {"name": "view-applications"},
+      {"name": "view-consent"}, {"name": "manage-consent", "composite": true, "composites": {"client": {"account": ["view-consent"]}}}
+    ]}
+  },
+  "clientScopeMappings": {"account": [{"client": "account-console", "roles": ["manage-account", "view-groups"]}]},
   "clientScopes": [
     {
       "name": "profile", "protocol": "openid-connect", "attributes": {"include.in.token.scope": "true"},
