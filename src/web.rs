@@ -339,6 +339,45 @@ struct Callback {
     state: Option<String>,
     code: Option<String>,
     iss: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+fn login_problem(
+    status: StatusCode,
+    title: &str,
+    description: &str,
+    destination: Option<&str>,
+) -> Response {
+    let (retry, label) = match destination {
+        Some("admin") => ("/login?admin=true", "重新登录后台"),
+        Some("register") => ("/register", "重新注册"),
+        _ => ("/login", "重新登录"),
+    };
+    let secondary = if destination.is_none() {
+        r#"<a class="button secondary" href="/admin">进入管理后台</a>"#
+    } else {
+        r#"<a class="button secondary" href="/">回到账号入口</a>"#
+    };
+    page(
+        status,
+        include_str!("../web/message.html")
+            .replace("{{title}}", title)
+            .replace("{{description}}", description)
+            .replace(
+                r#"<a class="button primary" href="/">回到账号入口</a>"#,
+                &format!(r#"<a class="button primary" href="{retry}">{label}</a>{secondary}"#),
+            ),
+    )
+}
+
+fn expired_login(destination: Option<&str>) -> Response {
+    login_problem(
+        StatusCode::UNAUTHORIZED,
+        "登录已过期",
+        "这次登录已失效。请从下方入口重新登录，并在新页面完成验证。",
+        destination,
+    )
 }
 
 async fn callback(
@@ -347,36 +386,43 @@ async fn callback(
     Query(input): Query<Callback>,
 ) -> Result<Response, ApiError> {
     let web = config(&state)?;
-    let value = input
-        .state
-        .as_deref()
-        .filter(|value| valid_secret(value))
-        .ok_or(ApiError::Unauthorized)?;
+    let Some(value) = input.state.as_deref().filter(|value| valid_secret(value)) else {
+        return Ok(expired_login(None));
+    };
     if get_cookie(&headers, &web.cookie_name("flow")) != Some(value)
         || input
             .iss
             .as_deref()
             .is_some_and(|issuer| issuer != state.oidc.issuer())
     {
-        return Err(ApiError::Unauthorized);
+        return Ok(expired_login(None));
     }
-    let (nonce, verifier, destination): (String, String, String) = sqlx::query_as(
-        "DELETE FROM browser_flows WHERE state_hash = $1 AND expires_at > now() RETURNING nonce, code_verifier, destination",
-    ).bind(digest(value)).fetch_optional(&state.db).await?.ok_or(ApiError::Unauthorized)?;
-    let Some(code) = input
+    let clear_flow = |response| with_cookie(response, &web.cookie("flow", "", 0));
+    let flow: Option<(String, String, String, bool)> = sqlx::query_as(
+        "DELETE FROM browser_flows WHERE state_hash = $1 RETURNING nonce, code_verifier, destination, expires_at > now()",
+    ).bind(digest(value)).fetch_optional(&state.db).await?;
+    let Some((nonce, verifier, destination, active)) = flow else {
+        return Ok(clear_flow(expired_login(None)));
+    };
+    let retry_destination = Some(destination.as_str());
+    if !active
+        || (input.error.as_deref() == Some("temporarily_unavailable")
+            && input.error_description.as_deref() == Some("authentication_expired"))
+    {
+        return Ok(clear_flow(expired_login(retry_destination)));
+    }
+
+    let code = input
         .code
         .as_deref()
-        .filter(|code| code.len() <= 8192 && !code.is_empty())
-    else {
-        return Ok(with_cookie(
-            page(
-                StatusCode::BAD_REQUEST,
-                include_str!("../web/message.html")
-                    .replace("{{title}}", "登录已取消")
-                    .replace("{{description}}", "返回登录入口后可以重新尝试。"),
-            ),
-            &web.cookie("flow", "", 0),
-        ));
+        .filter(|code| code.len() <= 8192 && !code.is_empty());
+    let (None, Some(code)) = (input.error, code) else {
+        return Ok(clear_flow(login_problem(
+            StatusCode::BAD_REQUEST,
+            "登录未完成",
+            "请从下方入口重新登录。",
+            retry_destination,
+        )));
     };
     let redirect_uri = web.callback();
     let mut fields = vec![
@@ -389,28 +435,41 @@ async fn callback(
     if let Some(secret) = &web.secret {
         fields.push(("client_secret", secret));
     }
-    let token_url = web.endpoints(&state).await?.token.clone();
-    let token = state.oidc.exchange_code(token_url, &fields).await?;
-    let profile = state
-        .oidc
-        .verify_login(&token, &web.client_id, &nonce)
-        .await?;
+    let profile = async {
+        let token_url = web.endpoints(&state).await?.token.clone();
+        let token = state.oidc.exchange_code(token_url, &fields).await?;
+        state
+            .oidc
+            .verify_login(&token, &web.client_id, &nonce)
+            .await
+    }
+    .await;
+    let profile = match profile {
+        Ok(profile) => profile,
+        Err(ApiError::Unauthorized) => return Ok(clear_flow(expired_login(retry_destination))),
+        Err(ApiError::Unavailable) => {
+            return Ok(clear_flow(login_problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "登录服务暂时不可用",
+                "请稍后从下方入口重新登录。",
+                retry_destination,
+            )));
+        }
+        Err(error) => return Err(error),
+    };
     if (web.require_mfa || destination == "admin")
         && profile.acr.as_deref() != Some(&state.admin_acr)
     {
         // Registration may finish with an enrollment session. Require an independent MFA login before admission.
         if destination == "register" {
-            return Ok(with_cookie(redirect("/login"), &web.cookie("flow", "", 0)));
+            return Ok(clear_flow(redirect("/login")));
         }
-        return Ok(with_cookie(
-            page(
-                StatusCode::FORBIDDEN,
-                include_str!("../web/message.html")
-                    .replace("{{title}}", "需要双因素验证")
-                    .replace("{{description}}", "请完成验证器绑定和双因素验证后再登录。"),
-            ),
-            &web.cookie("flow", "", 0),
-        ));
+        return Ok(clear_flow(login_problem(
+            StatusCode::FORBIDDEN,
+            "需要双因素验证",
+            "请完成验证器绑定和双因素验证后再登录。",
+            retry_destination,
+        )));
     }
     let mut tx = write_transaction(&state.db).await?;
     let issuer = &profile.identity.issuer;
@@ -464,7 +523,7 @@ async fn callback(
     } else {
         "/"
     };
-    let response = with_cookie(redirect(next), &web.cookie("flow", "", 0));
+    let response = clear_flow(redirect(next));
     Ok(with_cookie(response, &web.cookie("session", &cookie, 1800)))
 }
 

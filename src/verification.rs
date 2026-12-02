@@ -253,6 +253,64 @@ async fn browser_policy_flow(db: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["cache-control"], "no-store");
     assert!(html.contains("注册账号"));
+
+    let (status, headers, _) = web_request(
+        &app,
+        Request::builder()
+            .uri("/login?admin=true")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let admin_flow = cookie(&headers, "maggot_flow=");
+    let old_state = admin_flow.strip_prefix("maggot_flow=").unwrap();
+    let expired = format!(
+        "/oidc/callback?error=temporarily_unavailable&error_description=authentication_expired&state={old_state}"
+    );
+    let (status, headers, html) = web_request(
+        &app,
+        Request::builder()
+            .uri(&expired)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!headers.contains_key("set-cookie"));
+    assert!(html.contains("登录已过期") && html.contains("href=\"/admin\""));
+
+    let (status, headers, html) = web_request(
+        &app,
+        Request::builder()
+            .uri(&expired)
+            .header("cookie", &admin_flow)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(cookie(&headers, "maggot_flow="), "maggot_flow=");
+    assert!(html.contains("登录已过期") && html.contains("href=\"/login?admin=true\""));
+    assert!(!html.contains(old_state));
+    let (_, _, html) = web_request(
+        &app,
+        Request::builder()
+            .uri(&expired)
+            .header("cookie", &admin_flow)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(!html.contains("href=\"/login?admin=true\""));
+
     let (status, headers, _) = browser_sign_in(&app, &idp, "/register", "user", "1").await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(headers["location"], "/");
