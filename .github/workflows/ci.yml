@@ -119,5 +119,10 @@ jobs:
           sha256sum images.tar.gz > images.tar.gz.sha256
           gh release create "release-$IMAGE_TAG" images.tar.gz images.tar.gz.sha256 --target "$IMAGE_TAG" \
             --title "Maggot IAM $IMAGE_TAG" --notes 'Validated linux/amd64 Compose deployment images.' --latest=false
+          read -r main_revision _ < <(git ls-remote --exit-code origin refs/heads/main)
+          if [[ $main_revision != "$IMAGE_TAG" ]]; then
+            echo 'The versioned images are published. A newer commit is at the head of main.'
+            exit 0
+          fi
           docker tag "$REGISTRY_IMAGE:$IMAGE_TAG" "$REGISTRY_IMAGE:production"
           docker push "$REGISTRY_IMAGE:production"

@@ -93,10 +93,10 @@ def migrate(address, site, settings_file, realm_file):
             else:
                 admin("POST", f"/authentication/executions/{actual['id']}/config", config)
         if actual["requirement"] != desired["requirement"]:
-            admin("PUT", flow_path(child), {"id": actual["id"], "requirement": desired["requirement"]})
+            admin("PUT", flow_path(child), actual | {"requirement": desired["requirement"]})
 
     if branch["requirement"] != "CONDITIONAL":
-        admin("PUT", flow_path(parent), {"id": branch["id"], "requirement": "CONDITIONAL"})
+        admin("PUT", flow_path(parent), branch | {"requirement": "CONDITIONAL"})
 
     profile = admin("GET", "/users/profile")
     changed = False
