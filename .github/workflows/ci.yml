@@ -26,6 +26,7 @@ jobs:
       - run: cargo +1.98.0 fmt --all -- --check
       - run: cargo +1.98.0 test --locked policy_flow -- --ignored
       - run: node --check web/admin.js
+      - run: node --check web/account.js
 
   release:
     if: github.event_name == 'push' && github.repository == 'Xiangrui2026/maggot-iam'

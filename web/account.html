@@ -3,27 +3,46 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{csrf}}">
   <title>我的账号 · Maggot IAM</title>
   <link rel="stylesheet" href="/assets/site.css">
+  <script defer src="/assets/account.js"></script>
 </head>
-<body class="portal">
-  <header class="portal-header">
+<body>
+  <header class="portal-header profile-header">
     <a class="brand" href="/"><span class="mark" aria-hidden="true">M</span><span>Maggot IAM</span></a>
     <a class="header-link" href="/admin">管理后台</a>
   </header>
-  <main class="portal-main">
-    <section class="portal-card">
-      <h1>我的账号</h1>
-      <p>已登录为 <strong class="username">{{name}}</strong></p>
-      <div class="portal-actions">
-        {{security}}
-        <form method="post" action="/logout" class="logout-actions">
-          <input type="hidden" name="csrf" value="{{csrf}}">
-          <button class="button secondary" type="submit">退出当前应用</button>
-          <button class="text-button" type="submit" name="all" value="true">退出所有应用</button>
-        </form>
+  <main class="profile-main">
+    <section class="card profile-section">
+      <div class="profile-summary">
+        <div class="avatar" aria-hidden="true"><span class="avatar-silhouette"></span>{{avatar}}</div>
+        <div><h1>我的账号</h1><p class="username">{{heading}}</p></div>
       </div>
+      <form id="avatar-form" class="avatar-actions">
+        <label>更换头像 <input type="file" name="avatar" accept="image/png,image/jpeg,image/webp" required></label>
+        <button class="button secondary" type="submit">上传头像</button>
+        <button class="text-button" id="reset-avatar" type="button" {{avatar_hidden}}>恢复默认头像</button>
+      </form>
+      <p class="avatar-support">PNG、JPEG 或 WebP，最大 1 MB。</p>
+      <p id="avatar-status" role="status" aria-live="polite"></p>
     </section>
+    <section class="card profile-section">
+      <h2>个人资料</h2>
+      <form action="/account/profile" method="post" class="profile-form">
+        <input type="hidden" name="csrf" value="{{csrf}}">
+        <label>登录账号 <input value="{{username}}" readonly></label>
+        <label>显示名称（可选） <input name="display_name" value="{{display_name}}" maxlength="40" autocomplete="nickname"></label>
+        <label>个人简介（可选） <textarea name="bio" rows="3" maxlength="500">{{bio}}</textarea></label>
+        <button class="button primary" type="submit">保存资料</button>
+      </form>
+    </section>
+    {{security}}
+    <form method="post" action="/logout" class="logout-actions">
+      <input type="hidden" name="csrf" value="{{csrf}}">
+      <button class="button secondary" type="submit">退出当前应用</button>
+      <button class="text-button" type="submit" name="all" value="true">退出所有应用</button>
+    </form>
   </main>
 </body>
 </html>

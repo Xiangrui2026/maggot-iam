@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::http::ApiError;
 
 pub const ORGANIZATION: &str = "organization";
+pub const APPLICATION: &str = "application";
 
 pub fn slug(value: &str) -> Result<(), ApiError> {
     let mut chars = value.bytes();
@@ -70,8 +71,8 @@ impl Scope {
     pub fn validate(&self) -> Result<(), ApiError> {
         slug(&self.kind)?;
         match (self.kind.as_str(), self.id.as_deref()) {
-            (ORGANIZATION, None) => Ok(()),
-            (kind, Some(id)) if kind != ORGANIZATION => text(id, 255),
+            (ORGANIZATION | APPLICATION, None) => Ok(()),
+            (kind, Some(id)) if kind != ORGANIZATION && kind != APPLICATION => text(id, 255),
             _ => Err(ApiError::BadRequest("Only resource scopes require an id")),
         }
     }

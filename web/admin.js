@@ -1,18 +1,19 @@
 const csrf = document.querySelector('meta[name="csrf-token"]').content;
 const statusBox = document.querySelector('#status');
-const grantForm = document.querySelector('#grant-form');
-const pendingGrants = new WeakMap();
+const assignmentForm = document.querySelector('#attribute-assignment');
+const policyForm = document.querySelector('#policy-form');
 let dashboard;
 
 const actions = {
   bootstrap_platform_admin: '初始化平台管理员', register_application: '登记应用',
-  publish_manifest: '发布权限清单', set_application_maintainer: '分配应用维护者',
-  put_organization: '保存组织', set_organization_application: '分配应用',
-  register_principal: '登记主体', link_identity: '关联身份', set_principal_enabled: '更改账号状态',
-  set_member: '更新组织成员', set_scope: '更新资源范围', publish_role: '发布角色版本',
-  instantiate_role: '创建模板角色', set_delegation: '更新管理委派', put_binding: '发放角色',
-  revoke_binding: '撤销授权', put_query_client: '登记鉴权客户端', admin_denied: '管理操作被拒绝',
+  publish_manifest: '登记权限', register_principal: '登记主体', link_identity: '关联身份',
+  set_principal_enabled: '更改账号状态', set_scope: '更新资源范围',
+  put_query_client: '登记鉴权客户端', put_attribute: '定义属性', put_subject_attribute: '分配主体属性',
+  put_policy: '保存授权规则', set_policy_enabled: '更新授权规则状态', admin_denied: '管理操作被拒绝',
 };
+const sourceNames = {subject: '主体', resource: '资源'};
+const typeNames = {string: '字符串', boolean: '布尔值', number: '数值', string_set: '字符串集合'};
+const dateFormat = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'medium', timeStyle: 'short'});
 
 function showStatus(message, error = false) {
   statusBox.textContent = message;
@@ -63,25 +64,18 @@ function table(id, columns, rows, emptyMessage) {
   container.replaceChildren(grid);
 }
 
-function formatDate(value) {
-  return value ? new Intl.DateTimeFormat('zh-CN', {dateStyle: 'medium', timeStyle: 'short'}).format(new Date(value)) : '—';
-}
-
 function setOptions(select, values) {
   const previous = select.value;
   select.replaceChildren(new Option('请选择', ''), ...values.map(([value, name]) => new Option(name, value)));
   if (values.some(([value]) => value === previous)) select.value = previous;
 }
 
-function grantOptions() {
+function contextOptions() {
   if (!dashboard) return;
-  const {orgId, appId, role, scope} = grantForm.elements;
-  const inContext = row => row.org_id === orgId.value && row.app_id === appId.value;
-  setOptions(role, dashboard.roles.filter(inContext).map(row => [JSON.stringify({key: row.key, version: row.version}), `${row.name} · v${row.version}`]));
-  setOptions(scope, dashboard.scopes.filter(inContext).map(row => [
-    JSON.stringify(row.kind === 'organization' ? {type: row.kind} : {type: row.kind, id: row.ref}),
-    row.kind === 'organization' ? '整个组织' : `${row.kind} · ${row.ref}`,
-  ]));
+  const appForAssignment = assignmentForm.elements.appId.value;
+  const appForPolicy = policyForm.elements.appId.value;
+  setOptions(assignmentForm.elements.key, dashboard.attributes.filter(row => row.app_id === appForAssignment && row.source === 'subject').map(row => [row.key, row.key]));
+  setOptions(policyForm.elements.permission, dashboard.permissions.filter(row => row.app_id === appForPolicy).map(row => [row.key, row.key]));
 }
 
 function details(value) {
@@ -91,7 +85,7 @@ function details(value) {
 }
 
 function actionButton(label, handler) {
-  const button = element('button', label, 'text-button danger');
+  const button = element('button', label, 'text-button');
   button.type = 'button';
   button.addEventListener('click', async () => {
     button.disabled = true;
@@ -103,40 +97,50 @@ function actionButton(label, handler) {
 
 function render(data) {
   dashboard = data;
-  const enabled = value => value ? '已启用' : '已停用';
-  const principalName = principal => principal?.name || principal?.subject || principal?.id;
-  const names = new Map(data.principals.map(principal => [principal.id, principalName(principal)]));
-  const auditRow = row => [formatDate(row.occurred_at), actions[row.action] || row.action, row.actor_subject, details(row.details)];
+  const status = value => value ? '已启用' : '已停用';
+  const principalName = row => row.name || row.subject || row.id;
+  const names = new Map(data.principals.map(row => [row.id, principalName(row)]));
+  const auditRow = row => [dateFormat.format(new Date(row.occurred_at)), actions[row.action] || row.action, row.actor_subject, details(row.details)];
   for (const metric of document.querySelectorAll('[data-count]')) metric.textContent = data.counts[metric.dataset.count];
   table('recent-audit', ['时间', '操作', '操作者', '详情'], data.audit.slice(0, 5).map(auditRow), '暂无管理操作。');
   table('audit-table', ['时间', '操作', '操作者', '详情'], data.audit.map(auditRow), '暂无管理操作。');
   table('application-table', ['应用', '标识', '清单版本'], data.applications.map(row => [row.name, row.id, row.version]), '尚未登记应用。');
-  table('organization-table', ['组织', '标识', '状态'], data.organizations.map(row => [row.name, row.id, enabled(row.enabled)]), '尚未添加组织。');
-  table('enrollment-table', ['组织', '应用', '状态'], data.enrollments.map(row => [row.org_id, row.app_id, enabled(row.enabled)]), '尚未分配应用。');
-  table('membership-table', ['组织', '主体', '状态'], data.memberships.map(row => [row.org_id, names.get(row.principal_id) || row.principal_id, enabled(row.enabled)]), '尚未添加组织成员。');
-  table('principal-table', ['名称', 'IAM 主体 ID', '类型', '状态', '操作'], data.principals.map(row => [
-    principalName(row), row.id, row.kind === 'user' ? '用户' : '服务账号', enabled(row.enabled),
+  table('clients-table', ['应用', '客户端 ID', '状态', '授权模式'], data.query_clients.map(row => [row.app_id, row.client_id, status(row.enabled), row.uses_abac ? 'ABAC' : '旧版兼容']), '尚未登记鉴权客户端。');
+  table('permission-table', ['应用', '权限键', '资源类型'], data.permissions.map(row => [row.app_id, row.key, row.target_types.join('、')]), '尚未登记权限。');
+  table('attributes-table', ['应用', '来源', '属性键', '值类型'], data.attributes.map(row => [row.app_id, sourceNames[row.source], row.key, typeNames[row.value_type]]), '尚未定义属性。');
+  table('assignments-table', ['应用', '主体', '属性键', '值'], data.assignments.map(row => [row.app_id, names.get(row.principal_id) || row.principal_id, row.key, JSON.stringify(row.value)]), '尚未分配主体属性。');
+  table('principal-table', ['账号', 'IAM 主体 ID', '类型', '状态', '操作'], data.principals.map(row => [
+    principalName(row), row.id, row.platform_admin ? '平台管理员' : row.kind === 'user' ? '用户' : '服务账号', status(row.enabled),
     actionButton(row.enabled ? '停用' : '启用', async () => {
       if (row.enabled && !window.confirm('停用此主体并结束其 Maggot IAM 网页会话？')) return;
       await submit({operation: 'set_principal_enabled', principalId: row.id, enabled: !row.enabled});
     }),
   ]), '用户首次登录后会出现在此处。');
-  table('binding-table', ['主体', '组织', '应用', '角色', '范围', '到期时间', '状态', '操作'], data.bindings.map(row => {
-    const expired = row.expires_at && new Date(row.expires_at) <= new Date();
-    const active = !row.revoked_at && !expired;
-    const label = row.revoked_at ? '已撤销' : expired ? '已过期' : '有效';
-    return [names.get(row.principal_id) || row.principal_id, row.org_id, row.app_id,
-      `${row.role_key} · v${row.role_version}`, row.scope_kind === 'organization' ? '整个组织' : `${row.scope_kind} · ${row.scope_ref}`,
-      formatDate(row.expires_at), label, active ? actionButton('撤销', async () => {
-        if (!window.confirm('撤销这条角色授权？')) return;
-        await submit({operation: 'revoke_binding', orgId: row.org_id, appId: row.app_id, bindingId: row.id});
-      }) : '—'];
-  }), '尚未发放角色。');
+  table('policies-table', ['应用', '规则键', '权限键', '条件', '状态', '操作'], data.policies.map(row => [
+    row.app_id, row.key, row.permission, details(row.conditions), status(row.enabled),
+    policyActions(row),
+  ]), '尚未配置授权规则。');
   for (const select of document.querySelectorAll('select[data-options]')) {
     const source = select.dataset.options;
     setOptions(select, data[source].map(row => [row.id, source === 'principals' ? principalName(row) : `${row.name} · ${row.id}`]));
   }
-  grantOptions();
+  contextOptions();
+}
+
+function policyActions(row) {
+  const controls = element('div', undefined, 'record-actions');
+  const edit = actionButton('编辑', () => {
+    policyForm.elements.appId.value = row.app_id;
+    contextOptions();
+    policyForm.elements.permission.value = row.permission;
+    policyForm.elements.key.value = row.key;
+    policyForm.elements.conditions.value = JSON.stringify(row.conditions, null, 2);
+    policyForm.elements.enabled.checked = row.enabled;
+    policyForm.elements.conditions.focus();
+  });
+  const toggle = actionButton(row.enabled ? '停用' : '启用', () => submit({operation: 'set_policy_enabled', appId: row.app_id, key: row.key, enabled: !row.enabled}));
+  controls.append(edit, toggle);
+  return controls;
 }
 
 async function readDashboard() {
@@ -149,42 +153,30 @@ async function submit(payload) {
   showStatus('正在保存…');
   const response = await fetch('/admin/commands', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf}, body: JSON.stringify(payload)});
   if (!response.ok) {
-    const status = await response.json().catch(() => ({}));
-    const detail = status.message ? ` ${status.message}` : '';
-    throw new Error(response.status === 401 || response.status === 403 ? '权限不足或会话已失效。' : `保存失败。${detail}`);
+    const issue = await response.json().catch(() => ({}));
+    throw new Error(response.status === 401 || response.status === 403 ? '权限不足或会话已失效。' : `保存失败。${issue.message ? ' ' + issue.message : ''}`);
   }
-  try {
-    await readDashboard();
-    showStatus('操作已保存。');
-  } catch (error) {
-    showStatus(`操作已保存。${error.message}`, true);
-  }
+  try { await readDashboard(); showStatus('操作已保存。'); }
+  catch (error) { showStatus(`操作已保存。${error.message}`, true); }
+}
+
+function parseJson(value) {
+  try { return JSON.parse(value); } catch { throw new Error('请输入有效的 JSON。'); }
 }
 
 function formPayload(form) {
   const fields = Object.fromEntries(new FormData(form));
   const operation = form.dataset.command;
-  if (operation === 'json') {
-    try { return JSON.parse(fields.command); } catch { throw new Error('请输入有效的 JSON。'); }
-  }
+  for (const [key, value] of Object.entries(fields)) fields[key] = value.trim();
   for (const input of form.querySelectorAll('input[type="checkbox"]')) fields[input.name] = input.checked;
-  if (operation === 'put_binding') {
-    const binding = {orgId: fields.orgId, appId: fields.appId, principalId: fields.principalId,
-      role: JSON.parse(fields.role), scope: JSON.parse(fields.scope),
-      expiresAt: fields.expiresAt ? new Date(fields.expiresAt).toISOString() : null};
-    const key = JSON.stringify(binding);
-    const previous = pendingGrants.get(form);
-    binding.id = previous?.key === key ? previous.id : crypto.randomUUID();
-    pendingGrants.set(form, {key, id: binding.id});
-    return {operation, binding};
+  if (operation === 'publish_manifest') {
+    const app = dashboard?.applications.find(row => row.id === fields.appId);
+    if (!app) throw new Error('请选择已登记的应用。');
+    const targetTypes = [...new Set(fields.targetTypes.split(/[,，]/).map(value => value.trim()).filter(Boolean))];
+    return {operation, appId: app.id, version: app.version + 1, scopeTypes: targetTypes.filter(type => type !== 'application'), permissions: [{key: fields.permission, targetTypes}]};
   }
-  if (operation === 'publish_role') {
-    fields.role = {key: fields.key.trim(), version: Number(fields.version)};
-    fields.permissions = fields.permissions.split(/[\n,]/).map(value => value.trim()).filter(Boolean);
-    delete fields.key;
-    delete fields.version;
-  }
-  for (const key of ['appId', 'orgId', 'name']) if (typeof fields[key] === 'string') fields[key] = fields[key].trim();
+  if (operation === 'put_subject_attribute') fields.value = parseJson(fields.value);
+  if (operation === 'put_policy') fields.conditions = parseJson(fields.conditions);
   return {operation, ...fields};
 }
 
@@ -193,15 +185,13 @@ for (const form of document.querySelectorAll('form[data-command]')) {
     event.preventDefault();
     const button = event.submitter || form.querySelector('button[type="submit"]');
     button.disabled = true;
-    try {
-      await submit(formPayload(form));
-      pendingGrants.delete(form);
-    } catch (error) { showStatus(error.message, true); }
+    try { await submit(formPayload(form)); }
+    catch (error) { showStatus(error.message, true); }
     finally { button.disabled = false; }
   });
 }
-grantForm.elements.orgId.addEventListener('change', grantOptions);
-grantForm.elements.appId.addEventListener('change', grantOptions);
+assignmentForm.elements.appId.addEventListener('change', contextOptions);
+policyForm.elements.appId.addEventListener('change', contextOptions);
 window.addEventListener('hashchange', showPanel);
 showPanel();
 readDashboard().catch(error => showStatus(error.message, true));

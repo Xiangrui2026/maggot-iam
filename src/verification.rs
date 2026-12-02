@@ -189,8 +189,10 @@ async fn browser_sign_in(
     if path == "/register" {
         assert_eq!(params["prompt"], "create");
         assert!(!params.contains_key("acr_values"));
-    } else {
+    } else if path.contains("admin=true") {
         assert_eq!(params["acr_values"], "2");
+    } else {
+        assert!(!params.contains_key("acr_values"));
     }
     let now = chrono::Utc::now().timestamp();
     let token = idp.sign(
@@ -253,10 +255,96 @@ async fn browser_policy_flow(db: PgPool) {
     assert!(html.contains("注册账号"));
     let (status, headers, _) = browser_sign_in(&app, &idp, "/register", "user", "1").await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(headers["location"], "/login");
-    let (status, headers, _) = browser_sign_in(&app, &idp, "/register", "user", "2").await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers["location"], "/");
     let user_cookie = cookie(&headers, "maggot_session=");
+    let account_request = || {
+        Request::builder()
+            .uri("/")
+            .header("cookie", &user_cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _, html) = web_request(&app, account_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains("设置邮箱")
+            && html.contains("管理双因素验证")
+            && html.contains("avatar-silhouette")
+    );
+    let user_csrf = html
+        .split_once("name=\"csrf-token\" content=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let profile = Request::builder()
+        .method("POST")
+        .uri("/account/profile")
+        .header("cookie", &user_cookie)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "csrf={user_csrf}&display_name=%3CTest%3E&bio=Hello"
+        )))
+        .unwrap();
+    assert_eq!(web_request(&app, profile).await.0, StatusCode::SEE_OTHER);
+    let (_, _, html) = web_request(&app, account_request()).await;
+    assert!(html.contains("&lt;Test&gt;") && html.contains("Hello"));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(5, 8, image::Rgba([30, 60, 90, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let avatar_request = |method: &str, csrf: &str, body: Vec<u8>| {
+        Request::builder()
+            .method(method)
+            .uri("/account/avatar")
+            .header("cookie", &user_cookie)
+            .header("x-csrf-token", csrf)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(avatar_request("POST", "wrong", png.get_ref().clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(avatar_request("POST", user_csrf, png.into_inner()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let downloaded = app
+        .clone()
+        .oneshot(avatar_request("GET", "", vec![]))
+        .await
+        .unwrap();
+    assert_eq!(downloaded.status(), StatusCode::OK);
+    assert_eq!(downloaded.headers()["content-type"], "image/png");
+    let image =
+        image::load_from_memory(&to_bytes(downloaded.into_body(), 262_144).await.unwrap()).unwrap();
+    assert_eq!((image.width(), image.height()), (5, 5));
+    assert_eq!(
+        app.clone()
+            .oneshot(avatar_request("DELETE", user_csrf, vec![]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(avatar_request("GET", "", vec![]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     let user_request = || {
         Request::builder()
             .uri("/admin")
@@ -345,6 +433,103 @@ async fn browser_policy_flow(db: PgPool) {
         web_request(&app, get("/admin/data")).await.0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires an isolated PostgreSQL server via DATABASE_URL"]
+async fn abac_policy_flow(db: PgPool) {
+    let idp = FixtureIssuer::start().await;
+    admin::bootstrap(&db, &idp.issuer, "operator")
+        .await
+        .unwrap();
+    let app = router(AppState {
+        db,
+        oidc: OidcVerifier::new(idp.issuer.clone(), true).unwrap(),
+        admin_audience: ADMIN_AUD.into(),
+        admin_client: ADMIN_CLIENT.into(),
+        admin_acr: "2".into(),
+        query_audience: QUERY_AUD.into(),
+        web: None,
+        sync_accounts: false,
+    });
+    let operator = idp.token("operator", ADMIN_CLIENT, ADMIN_AUD, "iam.admin", "2");
+    let service = idp.token(
+        "client-user",
+        "shiku-query",
+        QUERY_AUD,
+        "authz.check authz.scopes.write",
+        "1",
+    );
+    let principal = Uuid::new_v4();
+    let admin_principal = Uuid::new_v4();
+    let ok = StatusCode::NO_CONTENT;
+    for input in [
+        json!({"operation":"register_application","appId":"shiku","name":"石库"}),
+        json!({"operation":"publish_manifest","appId":"shiku","version":1,"scopeTypes":["sample"],
+            "permissions":[{"key":"shiku:sample.read","targetTypes":["sample"]},{"key":"shiku:sample.edit","targetTypes":["sample"]}]}),
+        json!({"operation":"put_query_client","appId":"shiku","clientId":"shiku-query","subject":"client-user","enabled":true}),
+        json!({"operation":"register_principal","id":principal,"kind":"user","identity":{"issuer":idp.issuer,"subject":"reader"}}),
+        json!({"operation":"register_principal","id":admin_principal,"kind":"user","identity":{"issuer":idp.issuer,"subject":"operator"}}),
+        json!({"operation":"put_attribute","appId":"shiku","source":"subject","key":"clearance","valueType":"number"}),
+        json!({"operation":"put_attribute","appId":"shiku","source":"resource","key":"published","valueType":"boolean"}),
+        json!({"operation":"put_policy","appId":"shiku","key":"read-published","permission":"shiku:sample.read","enabled":true,
+            "conditions":[{"source":"subject","key":"clearance","op":"gte","value":3},{"source":"resource","key":"published","op":"eq","value":true}]}),
+    ] {
+        command(&app, &operator, input, ok).await;
+    }
+    let mut read = json!({"subject":{"issuer":idp.issuer,"subject":"reader"},"permission":"shiku:sample.read",
+        "target":{"type":"sample","id":"sample-42"},"resourceAttributes":{"published":true}});
+    decision(&app, &service, read.clone(), false).await;
+    let put_clearance = |value: Value| json!({"operation":"put_subject_attribute","appId":"shiku","principalId":principal,"key":"clearance","value":value});
+    command(
+        &app,
+        &operator,
+        put_clearance(json!("4")),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    command(&app, &operator, put_clearance(json!(4)), ok).await;
+    decision(&app, &service, read.clone(), true).await;
+    read["orgId"] = json!("ignored-legacy-input");
+    decision(&app, &service, read.clone(), true).await;
+    command(&app, &operator, put_clearance(Value::Null), ok).await;
+    decision(&app, &service, read.clone(), false).await;
+    read["subject"]["subject"] = json!("operator");
+    decision(&app, &service, read.clone(), true).await;
+    read["resourceAttributes"]["published"] = json!("true");
+    decision(&app, &service, read.clone(), false).await;
+    read["resourceAttributes"]["published"] = json!(true);
+    read["permission"] = json!("shiku:sample.edit");
+    decision(&app, &service, read.clone(), false).await;
+    read["permission"] = json!("reports:sample.read");
+    assert_eq!(
+        request(&app, "POST", CHECK, &service, read.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    read["permission"] = json!("shiku:sample.read");
+    command(&app, &operator, json!({"operation":"set_policy_enabled","appId":"shiku","key":"read-published","enabled":false}), ok).await;
+    decision(&app, &service, read.clone(), false).await;
+    command(&app, &operator, json!({"operation":"set_policy_enabled","appId":"shiku","key":"read-published","enabled":true}), ok).await;
+    let archived = request(
+        &app,
+        "PUT",
+        "/v1/authorization/scopes",
+        &service,
+        json!({"scope":{"type":"sample","id":"sample-42"},"archived":true}),
+    )
+    .await;
+    assert_eq!(archived.0, ok, "{}", archived.1);
+    decision(&app, &service, read.clone(), false).await;
+    read["target"]["id"] = json!("live-sample");
+    decision(&app, &service, read.clone(), true).await;
+    command(
+        &app,
+        &operator,
+        json!({"operation":"set_principal_enabled","principalId":admin_principal,"enabled":false}),
+        ok,
+    )
+    .await;
+    decision(&app, &service, read, false).await;
 }
 
 #[sqlx::test(migrations = "./migrations")]

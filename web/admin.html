@@ -13,9 +13,10 @@
     <a class="brand" href="/admin"><span class="mark" aria-hidden="true">M</span><span>Maggot IAM</span></a>
     <nav aria-label="管理后台导航">
       <a href="#overview" data-view="overview" aria-current="page">总览</a>
-      <a href="#applications" data-view="applications">应用与组织</a>
-      <a href="#principals" data-view="principals">账号与成员</a>
-      <a href="#access" data-view="access">角色与授权</a>
+      <a href="#applications" data-view="applications">应用</a>
+      <a href="#principals" data-view="principals">账号</a>
+      <a href="#attributes" data-view="attributes">属性</a>
+      <a href="#policies" data-view="policies">授权规则</a>
       <a href="#audit" data-view="audit">审计日志</a>
     </nav>
   </aside>
@@ -25,20 +26,20 @@
       <div id="status" class="status" role="status" aria-live="polite" hidden></div>
       <noscript><p class="status">请启用 JavaScript 以使用管理后台。</p></noscript>
       <section data-panel="overview">
-        <div class="page-heading"><div><h1>身份与权限总览</h1><p>管理接入应用、组织和访问权限。</p></div><a class="button primary" href="#applications">接入应用</a></div>
+        <div class="page-heading"><div><h1>身份与权限总览</h1><p>按应用管理主体属性、资源属性和授权规则。</p></div><a class="button primary" href="#applications">接入应用</a></div>
         <div class="metric-grid">
           <a class="metric card" href="#applications"><span>接入应用</span><strong data-count="applications">—</strong></a>
-          <a class="metric card" href="#applications"><span>已启用组织</span><strong data-count="organizations">—</strong></a>
           <a class="metric card" href="#principals"><span>已启用主体</span><strong data-count="principals">—</strong></a>
-          <a class="metric card" href="#access"><span>有效授权记录</span><strong data-count="bindings">—</strong></a>
+          <a class="metric card" href="#attributes"><span>属性定义</span><strong data-count="attributes">—</strong></a>
+          <a class="metric card" href="#policies"><span>已启用规则</span><strong data-count="policies">—</strong></a>
         </div>
         <section class="card table-card"><header><h2>最近管理操作</h2><a class="inline-link" href="#audit">查看审计</a></header><div id="recent-audit" class="table-scroll"></div></section>
       </section>
       <section data-panel="applications" hidden>
-        <div class="page-heading"><div><h1>应用与组织</h1><p>登记项目并选择哪些组织可以使用它。</p></div></div>
+        <div class="page-heading"><div><h1>应用</h1><p>登记项目、权限和服务端鉴权客户端。</p></div></div>
         <div class="pair-grid">
           <section class="card table-card"><header><h2>接入应用</h2></header><div id="application-table" class="table-scroll"></div></section>
-          <section class="card table-card"><header><h2>组织</h2></header><div id="organization-table" class="table-scroll"></div></section>
+          <section class="card table-card"><header><h2>鉴权客户端</h2></header><div id="clients-table" class="table-scroll"></div></section>
         </div>
         <div class="form-grid">
           <form class="card form-card" data-command="register_application">
@@ -47,65 +48,62 @@
             <label>应用名称<input name="name" placeholder="石库" required maxlength="128"></label>
             <button class="button primary" type="submit">登记应用</button>
           </form>
-          <form class="card form-card" data-command="put_organization">
-            <h2>保存组织</h2>
-            <label>组织标识<input name="orgId" placeholder="lab-a" required maxlength="63"></label>
-            <label>组织名称<input name="name" placeholder="实验室 A" required maxlength="128"></label>
-            <label class="checkbox"><input name="enabled" type="checkbox" checked>启用组织</label>
-            <button class="button primary" type="submit">保存组织</button>
-          </form>
-          <form class="card form-card" data-command="set_organization_application">
-            <h2>分配应用</h2>
-            <label>组织<select name="orgId" data-options="organizations" required></select></label>
+          <form class="card form-card" data-command="publish_manifest">
+            <h2>登记权限</h2>
             <label>应用<select name="appId" data-options="applications" required></select></label>
-            <label class="checkbox"><input name="enabled" type="checkbox" checked>允许此组织使用</label>
-            <button class="button primary" type="submit">保存分配</button>
+            <label>权限键<input name="permission" placeholder="shiku:sample.read" required></label>
+            <label>资源类型（逗号分隔）<input name="targetTypes" placeholder="sample" required></label>
+            <button class="button primary" type="submit">登记权限</button>
+          </form>
+          <form class="card form-card" data-command="put_query_client">
+            <h2>登记鉴权客户端</h2>
+            <label>应用<select name="appId" data-options="applications" required></select></label>
+            <label>客户端 ID<input name="clientId" required></label>
+            <label>服务账号 sub<input name="subject" required></label>
+            <label class="checkbox"><input name="enabled" type="checkbox" checked>启用</label>
+            <button class="button primary" type="submit">保存客户端</button>
           </form>
         </div>
-        <section class="card table-card"><header><h2>组织应用分配</h2></header><div id="enrollment-table" class="table-scroll"></div></section>
+        <section class="card table-card"><header><h2>已登记权限</h2></header><div id="permission-table" class="table-scroll"></div></section>
       </section>
       <section data-panel="principals" hidden>
-        <div class="page-heading"><div><h1>账号与成员</h1><p>查看已登录账号，添加组织成员或停用账号。</p></div></div>
+        <div class="page-heading"><div><h1>账号</h1><p>查看已登录账号和服务主体。平台管理员自动满足所有主体属性条件。</p></div></div>
         <section class="card table-card"><header><h2>账号与服务主体</h2></header><div id="principal-table" class="table-scroll"></div></section>
-        <div class="pair-grid">
-          <form class="card form-card" data-command="set_member">
-            <h2>组织成员</h2>
-            <label>组织<select name="orgId" data-options="organizations" required></select></label>
-            <label>主体<select name="principalId" data-options="principals" required></select></label>
-            <label class="checkbox"><input name="enabled" type="checkbox" checked>启用成员资格</label>
-            <button class="button primary" type="submit">保存成员</button>
-          </form>
-          <section class="card table-card"><header><h2>组织成员关系</h2></header><div id="membership-table" class="table-scroll"></div></section>
-        </div>
       </section>
-      <section data-panel="access" hidden>
-        <div class="page-heading"><div><h1>角色与授权</h1><p>按组织、应用和资源范围发放角色。</p></div></div>
-        <section class="card table-card"><header><h2>授权记录</h2></header><div id="binding-table" class="table-scroll"></div></section>
+      <section data-panel="attributes" hidden>
+        <div class="page-heading"><div><h1>属性</h1><p>主体属性由 IAM 管理，资源属性由项目后端提供。</p></div></div>
         <div class="pair-grid">
-          <form class="card form-card" data-command="put_binding" id="grant-form">
-            <h2>发放角色</h2>
-            <div class="fields"><label>组织<select name="orgId" data-options="organizations" required></select></label><label>应用<select name="appId" data-options="applications" required></select></label></div>
-            <label>主体<select name="principalId" data-options="principals" required></select></label>
-            <div class="fields"><label>角色版本<select name="role" required></select></label><label>生效范围<select name="scope" required></select></label></div>
-            <label>到期时间（可选）<input type="datetime-local" name="expiresAt"></label>
-            <button class="button primary" type="submit">发放角色</button>
+          <form class="card form-card" data-command="put_attribute">
+            <h2>定义属性</h2>
+            <label>应用<select name="appId" data-options="applications" required></select></label>
+            <div class="fields"><label>来源<select name="source"><option value="subject">主体</option><option value="resource">资源</option></select></label><label>属性键<input name="key" placeholder="clearance" required maxlength="63"></label></div>
+            <label>值类型<select name="valueType"><option value="string">字符串</option><option value="boolean">布尔值</option><option value="number">数值</option><option value="string_set">字符串集合</option></select></label>
+            <button class="button primary" type="submit">保存定义</button>
           </form>
-          <form class="card form-card" data-command="publish_role">
-            <h2>发布角色版本</h2>
-            <div class="fields"><label>组织<select name="orgId" data-options="organizations" required></select></label><label>应用<select name="appId" data-options="applications" required></select></label></div>
-            <div class="fields"><label>角色标识<input name="key" placeholder="viewer" required maxlength="63"></label><label>版本<input type="number" name="version" required min="1" value="1"></label></div>
-            <label>角色名称<input name="name" placeholder="查看者" required maxlength="128"></label>
-            <label>权限键（每行一个）<textarea name="permissions" required rows="3" placeholder="shiku:sample.read"></textarea></label>
-            <button class="button primary" type="submit">发布版本</button>
+          <form class="card form-card" data-command="put_subject_attribute" id="attribute-assignment">
+            <h2>分配主体属性</h2>
+            <label>应用<select name="appId" data-options="applications" required></select></label>
+            <label>主体<select name="principalId" data-options="principals" required></select></label>
+            <label>主体属性<select name="key" id="subject-attribute" required></select></label>
+            <label>属性值（JSON）<input name="value" placeholder='3、true、"编辑者" 或 null' required></label>
+            <p>填写 <code>null</code> 撤销该属性赋值。</p>
+            <button class="button primary" type="submit">保存属性值</button>
           </form>
         </div>
-        <details class="card form-card">
-          <summary>应用清单与其他管理命令</summary>
-          <form data-command="json" class="advanced-form">
-            <label>JSON 命令<textarea name="command" spellcheck="false" rows="8" required placeholder='{"operation":"publish_manifest","appId":"shiku","version":1,"scopeTypes":["workspace"],"permissions":[{"key":"shiku:sample.read","targetTypes":["workspace"]}],"roleTemplates":[]}'></textarea></label>
-            <button class="button secondary" type="submit">执行命令</button>
-          </form>
-        </details>
+        <section class="card table-card"><header><h2>属性定义</h2></header><div id="attributes-table" class="table-scroll"></div></section>
+        <section class="card table-card"><header><h2>主体属性值</h2></header><div id="assignments-table" class="table-scroll"></div></section>
+      </section>
+      <section data-panel="policies" hidden>
+        <div class="page-heading"><div><h1>授权规则</h1><p>同一规则内的条件全部满足即匹配。一个功能可配置多条允许规则。</p></div></div>
+        <form class="card form-card table-card" data-command="put_policy" id="policy-form">
+          <h2>保存允许规则</h2>
+          <div class="fields"><label>应用<select name="appId" data-options="applications" required></select></label><label>权限<select name="permission" id="policy-permission" required></select></label></div>
+          <label>规则键<input name="key" placeholder="reviewers_can_read" required maxlength="63"></label>
+          <label>条件（JSON）<textarea name="conditions" spellcheck="false" rows="5" required placeholder='[{"source":"subject","key":"clearance","op":"gte","value":3}]'></textarea></label>
+          <label class="checkbox"><input name="enabled" type="checkbox" checked>启用规则</label>
+          <button class="button primary" type="submit">保存规则</button>
+        </form>
+        <section class="card table-card"><header><h2>授权规则</h2></header><div id="policies-table" class="table-scroll"></div></section>
       </section>
       <section data-panel="audit" hidden>
         <div class="page-heading"><div><h1>审计日志</h1><p>查看最近的管理操作及其结果。</p></div></div>

@@ -5,6 +5,7 @@ use axum::{
     routing::{post, put},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction, types::Json as SqlJson};
 use uuid::Uuid;
 
@@ -12,7 +13,7 @@ use crate::{
     AppState,
     auth::Actor,
     http::{ApiError, ApiJson},
-    model::{Identity, ORGANIZATION, Scope, permission_app, slug},
+    model::{APPLICATION, Identity, ORGANIZATION, Scope, permission_app, slug},
 };
 
 pub fn routes() -> Router<AppState> {
@@ -40,24 +41,28 @@ impl FromRequestParts<AppState> for QueryActor {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Check {
     subject: Identity,
-    org_id: String,
+    org_id: Option<String>,
     permission: String,
     target: Scope,
+    #[serde(default)]
+    resource_attributes: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BatchCheck {
     subject: Identity,
-    org_id: String,
+    org_id: Option<String>,
     checks: Vec<CheckItem>,
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CheckItem {
     permission: String,
     target: Scope,
+    #[serde(default)]
+    resource_attributes: Map<String, Value>,
 }
 
 #[derive(Serialize)]
@@ -70,7 +75,7 @@ struct Decision {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScopeChange {
-    org_id: String,
+    org_id: Option<String>,
     scope: Scope,
     archived: bool,
 }
@@ -83,8 +88,16 @@ async fn check(
     let item = CheckItem {
         permission: input.permission,
         target: input.target,
+        resource_attributes: input.resource_attributes,
     };
-    let mut decisions = evaluate(&state, &actor, &input.subject, &input.org_id, &[item]).await?;
+    let mut decisions = evaluate(
+        &state,
+        &actor,
+        &input.subject,
+        input.org_id.as_deref(),
+        &[item],
+    )
+    .await?;
     let decision = decisions.pop().ok_or(ApiError::Internal)?;
     Ok(([("cache-control", "no-store")], Json(decision)))
 }
@@ -97,7 +110,14 @@ async fn batch_check(
     if !(1..=50).contains(&input.checks.len()) {
         return Err(ApiError::BadRequest("Expected 1 to 50 checks"));
     }
-    let decisions = evaluate(&state, &actor, &input.subject, &input.org_id, &input.checks).await?;
+    let decisions = evaluate(
+        &state,
+        &actor,
+        &input.subject,
+        input.org_id.as_deref(),
+        &input.checks,
+    )
+    .await?;
     Ok(([("cache-control", "no-store")], Json(decisions)))
 }
 
@@ -105,17 +125,27 @@ async fn evaluate(
     state: &AppState,
     actor: &Actor,
     subject: &Identity,
-    org: &str,
+    org: Option<&str>,
     checks: &[CheckItem],
 ) -> Result<Vec<Decision>, ApiError> {
     if !actor.has_scope("authz.check") {
         return Err(ApiError::Forbidden);
     }
     subject.validate()?;
-    slug(org)?;
+    if let Some(org) = org {
+        slug(org)?;
+    }
     for item in checks {
         permission_app(&item.permission)?;
         item.target.validate()?;
+        if item.resource_attributes.len() > 32 {
+            return Err(ApiError::BadRequest(
+                "At most 32 resource attributes are supported",
+            ));
+        }
+        for key in item.resource_attributes.keys() {
+            slug(key)?;
+        }
     }
 
     let results: Vec<(Option<String>, bool, bool)> =
@@ -142,16 +172,19 @@ async fn evaluate(
 async fn query_application(
     conn: &mut PgConnection,
     actor: &Actor,
-    org: &str,
-) -> Result<String, ApiError> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT iam_query_application($1, $2, $3, $4)")
-        .bind(&actor.identity.issuer)
-        .bind(&actor.client_id)
-        .bind(&actor.identity.subject)
-        .bind(org)
-        .fetch_one(conn)
-        .await?
-        .ok_or(ApiError::Forbidden)
+    org: Option<&str>,
+) -> Result<(String, bool), ApiError> {
+    let (app, modern): (Option<String>, bool) = sqlx::query_as(
+        "SELECT COALESCE(modern.app, iam_query_application($1, $2, $3, $4)), modern.app IS NOT NULL
+         FROM (SELECT iam_abac_client($1, $2, $3) AS app) modern",
+    )
+    .bind(&actor.identity.issuer)
+    .bind(&actor.client_id)
+    .bind(&actor.identity.subject)
+    .bind(org)
+    .fetch_one(conn)
+    .await?;
+    Ok((app.ok_or(ApiError::Forbidden)?, modern))
 }
 
 async fn change_scope(
@@ -162,10 +195,24 @@ async fn change_scope(
     if !actor.has_scope("authz.scopes.write") {
         return Err(ApiError::Forbidden);
     }
-    slug(&input.org_id)?;
+    let org = input.org_id.as_deref();
+    if let Some(org) = org {
+        slug(org)?;
+    }
     let mut tx = write_transaction(&state.db).await?;
-    let app = query_application(&mut tx, &actor, &input.org_id).await?;
-    set_scope(&mut tx, &input.org_id, &app, &input.scope, input.archived).await?;
+    let (app, modern) = query_application(&mut tx, &actor, org).await?;
+    if modern {
+        set_abac_scope(&mut tx, &app, &input.scope, input.archived).await?;
+    } else {
+        set_scope(
+            &mut tx,
+            org.ok_or(ApiError::Forbidden)?,
+            &app,
+            &input.scope,
+            input.archived,
+        )
+        .await?;
+    }
     audit(
         &mut tx,
         &actor.identity,
@@ -179,6 +226,34 @@ async fn change_scope(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub async fn set_abac_scope(
+    conn: &mut PgConnection,
+    app: &str,
+    scope: &Scope,
+    archived: bool,
+) -> Result<(), ApiError> {
+    slug(app)?;
+    scope.validate()?;
+    if matches!(scope.kind.as_str(), ORGANIZATION | APPLICATION) {
+        return Err(ApiError::BadRequest("Expected a resource type and ID"));
+    }
+    let result = sqlx::query(
+        "INSERT INTO abac_scopes (app_id, kind, ref, archived) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (app_id, kind, ref) DO UPDATE SET archived = EXCLUDED.archived
+         WHERE NOT abac_scopes.archived OR EXCLUDED.archived",
+    )
+    .bind(app)
+    .bind(&scope.kind)
+    .bind(scope.reference())
+    .bind(archived)
+    .execute(conn)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::Conflict("An archived scope cannot be reused"));
+    }
+    Ok(())
+}
+
 pub async fn set_scope(
     conn: &mut PgConnection,
     org: &str,
@@ -187,7 +262,7 @@ pub async fn set_scope(
     archived: bool,
 ) -> Result<(), ApiError> {
     scope.validate()?;
-    if scope.kind == ORGANIZATION {
+    if matches!(scope.kind.as_str(), ORGANIZATION | APPLICATION) {
         return Err(ApiError::BadRequest(
             "Organization scopes are managed with the application enrollment",
         ));

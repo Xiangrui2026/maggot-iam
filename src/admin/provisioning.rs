@@ -15,7 +15,7 @@ pub async fn register_app(conn: &mut PgConnection, app: &str, name: &str) -> Res
         .bind(name)
         .execute(&mut *conn)
         .await?;
-    sqlx::query("INSERT INTO scope_types (app_id, kind) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO scope_types (app_id, kind) VALUES ($1, $2), ($1, 'application')")
         .bind(app)
         .bind(ORGANIZATION)
         .execute(conn)
@@ -202,13 +202,15 @@ pub async fn put_query_client(
     app: &str,
     client: &str,
     subject: &str,
-    orgs: &[String],
+    orgs: Option<&[String]>,
     enabled: bool,
 ) -> Result<(), ApiError> {
     slug(app)?;
     text(client, 255)?;
     text(subject, 255)?;
-    if orgs.len() > 500 || (enabled && orgs.is_empty()) {
+    let uses_abac = orgs.is_none();
+    let orgs = orgs.unwrap_or_default();
+    if orgs.len() > 500 || (!uses_abac && enabled && orgs.is_empty()) {
         return Err(ApiError::BadRequest(
             "Register 1 to 500 organizations for an enabled query client",
         ));
@@ -217,10 +219,10 @@ pub async fn put_query_client(
         slug(org)?;
     }
     let result = sqlx::query(
-        "INSERT INTO query_clients (issuer, client_id, subject, app_id, enabled) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (issuer, client_id) DO UPDATE SET enabled = EXCLUDED.enabled
+        "INSERT INTO query_clients (issuer, client_id, subject, app_id, enabled, uses_abac) VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (issuer, client_id) DO UPDATE SET enabled = EXCLUDED.enabled, uses_abac = EXCLUDED.uses_abac
            WHERE query_clients.subject = EXCLUDED.subject AND query_clients.app_id = EXCLUDED.app_id",
-    ).bind(issuer).bind(client).bind(subject).bind(app).bind(enabled).execute(&mut *conn).await?;
+    ).bind(issuer).bind(client).bind(subject).bind(app).bind(enabled).bind(uses_abac).execute(&mut *conn).await?;
     if result.rows_affected() == 0 {
         return Err(ApiError::Conflict(
             "The client already belongs to a different subject or application",

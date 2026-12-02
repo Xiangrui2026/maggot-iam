@@ -1,3 +1,4 @@
+mod abac;
 mod policies;
 mod provisioning;
 
@@ -166,6 +167,7 @@ enum Command {
         version: i32,
         scope_types: Vec<String>,
         permissions: Vec<PermissionSpec>,
+        #[serde(default)]
         role_templates: Vec<TemplateSpec>,
     },
     SetApplicationMaintainer {
@@ -202,7 +204,7 @@ enum Command {
         enabled: bool,
     },
     SetScope {
-        org_id: String,
+        org_id: Option<String>,
         app_id: String,
         scope: Scope,
         archived: bool,
@@ -242,7 +244,31 @@ enum Command {
         app_id: String,
         client_id: String,
         subject: String,
-        organizations: Vec<String>,
+        organizations: Option<Vec<String>>,
+        enabled: bool,
+    },
+    PutAttribute {
+        app_id: String,
+        source: abac::Source,
+        key: String,
+        value_type: abac::ValueType,
+    },
+    PutSubjectAttribute {
+        app_id: String,
+        principal_id: Uuid,
+        key: String,
+        value: Value,
+    },
+    PutPolicy {
+        app_id: String,
+        key: String,
+        permission: String,
+        enabled: bool,
+        conditions: Vec<abac::Condition>,
+    },
+    SetPolicyEnabled {
+        app_id: String,
+        key: String,
         enabled: bool,
     },
 }
@@ -388,9 +414,13 @@ async fn execute_platform(
             scope,
             archived,
         } => {
-            slug(&org_id)?;
             slug(&app_id)?;
-            set_scope(conn, &org_id, &app_id, &scope, archived).await
+            if let Some(org_id) = org_id {
+                slug(&org_id)?;
+                set_scope(conn, &org_id, &app_id, &scope, archived).await
+            } else {
+                crate::authz::set_abac_scope(conn, &app_id, &scope, archived).await
+            }
         }
         PublishRole {
             org_id,
@@ -442,11 +472,35 @@ async fn execute_platform(
                 &app_id,
                 &client_id,
                 &subject,
-                &organizations,
+                organizations.as_deref(),
                 enabled,
             )
             .await
         }
+        PutAttribute {
+            app_id,
+            source,
+            key,
+            value_type,
+        } => abac::put_attribute(conn, &app_id, source, &key, value_type).await,
+        PutSubjectAttribute {
+            app_id,
+            principal_id,
+            key,
+            value,
+        } => abac::put_subject_attribute(conn, &app_id, principal_id, &key, value).await,
+        PutPolicy {
+            app_id,
+            key,
+            permission,
+            enabled,
+            conditions,
+        } => abac::put_policy(conn, &app_id, &key, &permission, enabled, &conditions).await,
+        SetPolicyEnabled {
+            app_id,
+            key,
+            enabled,
+        } => abac::set_policy_enabled(conn, &app_id, &key, enabled).await,
         PublishManifest { .. } | PutBinding { .. } | RevokeBinding { .. } => {
             Err(ApiError::Internal)
         }

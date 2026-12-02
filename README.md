@@ -1,6 +1,6 @@
 # Maggot IAM
 
-面向石库和其他项目的统一身份与权限系统。Rust/Axum 提供账号门户、管理员后台、权限 API 和审计。Keycloak 提供 OIDC 登录、账号注册、单点登录及 TOTP 双因素认证。PostgreSQL 保存会话、组织、角色和授权记录。
+面向石库和其他项目的统一身份与权限系统。Rust/Axum 提供个人资料与头像、管理员后台、ABAC 权限 API 和审计。Keycloak 管理 OIDC 登录、注册、邮箱、密码和 TOTP。PostgreSQL 保存会话、资料、属性和授权规则。
 
 ## 本地启动
 
@@ -20,8 +20,8 @@ $env:IAM_ALLOW_LOOPBACK_HTTP = '1'
 cargo run --locked
 ```
 
-- [账号入口](http://127.0.0.1:3000/) 提供登录和注册。首次使用时 Keycloak 引导绑定 TOTP 验证器。
-- [管理后台](http://127.0.0.1:3000/admin) 提供应用和组织管理、成员开通和停用、角色发放和撤销、审计查询。
+- [账号入口](http://127.0.0.1:3000/) 支持只用用户名和密码注册。登录后可修改显示名称、简介、头像、邮箱、密码和双因素验证器。
+- [管理后台](http://127.0.0.1:3000/admin) 提供应用接入、主体属性赋值、授权规则和审计查询。
 - [服务就绪](http://127.0.0.1:3000/health/ready) 检查 IAM 数据库和 OIDC 公钥端点。
 
 本机已有 PostgreSQL 和 Keycloak 时，可以直接使用它们。为 IAM 创建独立数据库，把 [开发 realm](keycloak/maggot-iam-realm.json) 导入 Keycloak，再用实际地址设置上述环境变量并启动 Rust 服务。 [Keycloak OpenJDK 安装指南](https://www.keycloak.org/getting-started/getting-started-zip)
@@ -35,15 +35,15 @@ cargo run --locked
 cargo run --locked -- bootstrap-platform-admin '替换为用户 ID'
 ```
 
-3. 打开 `/admin`。后端同时检查平台授权和 IdP 签发的 `acr=2`。注册只建立身份记录，组织成员资格与项目角色均须单独授予。
+3. 打开 `/admin`。后端同时检查平台授权和 IdP 签发的 `acr=2`，管理员首次进入后台时可按页面提示绑定验证器。普通账号注册后在功能规则匹配前没有业务权限。
 
 ## 项目接入
 
 1. 在 Keycloak 为项目登记 Web/OIDC 客户端、精确回调地址和专用 API 受众。项目使用授权码 + PKCE `S256`，后端限制有效令牌的 issuer、`aud`、有效期和类型。需要强制 TOTP 的客户端请求 `acr_values=2`，并在 Keycloak 配置 `Minimum ACR Value`。 [Keycloak Server Administration Guide](https://www.keycloak.org/docs/latest/server_admin/) · [OAuth 2.0 安全最佳实践](https://www.rfc-editor.org/rfc/rfc9700.html)
-2. 在 IAM 管理后台登记应用和组织，发布应用的权限清单并开通组织应用。清单、鉴权客户端、权限委派可在「角色与授权」下的命令面板提交。示例 realm 提供 `shiku-authz-check` 和 `reports-authz-check`，两者有各自的服务账号。
-3. 配置服务端 `client_credentials`，请求目标受众为 `maggot-authz-api` 的令牌。将令牌中的服务账号 `sub`、`clientId` 及获准的组织登记至 IAM。项目业务后端验证用户身份与资源归属后调用 IAM。
+2. 在 IAM 管理后台登记应用、权限、属性和允许规则。示例 realm 提供 `shiku-authz-check` 和 `reports-authz-check`，两者有各自的服务账号。
+3. 配置服务端 `client_credentials`，请求目标受众为 `maggot-authz-api` 的令牌。将服务账号 `sub`、`clientId` 登记至 IAM。项目后端验证用户身份后，从自己的数据库读取资源标识和属性，再调用 IAM。
 
-石库权限清单示例。用后台命令面板或 `POST /v1/admin/commands` 提交。
+石库权限清单示例。使用后台登记权限或通过 `POST /v1/admin/commands` 提交。
 
 ```json
 {
@@ -54,12 +54,11 @@ cargo run --locked -- bootstrap-platform-admin '替换为用户 ID'
   "permissions": [
     {"key": "shiku:sample.read", "targetTypes": ["workspace"]},
     {"key": "shiku:sample.export", "targetTypes": ["workspace"]}
-  ],
-  "roleTemplates": [{"key": "viewer", "permissions": ["shiku:sample.read"]}]
+  ]
 }
 ```
 
-登记鉴权客户端时，`subject` 是 Keycloak 服务账号的 `sub`。该命令替换此客户端的组织白名单。
+登记鉴权客户端时，`subject` 是 Keycloak 服务账号的 `sub`。省略 `organizations` 即使用 ABAC。
 
 ```json
 {
@@ -67,25 +66,26 @@ cargo run --locked -- bootstrap-platform-admin '替换为用户 ID'
   "appId": "shiku",
   "clientId": "shiku-authz-check",
   "subject": "替换为服务账号的 sub",
-  "organizations": ["lab-a"],
   "enabled": true
 }
 ```
 
-使用 `PUT /v1/authorization/scopes` 注册业务范围。服务令牌需具有 `authz.scopes.write`，同时受项目和组织白名单约束。也可以在后台命令面板提交 `set_scope`。组织级范围随组织应用开通自动建立。
+如需永久封存业务资源，调用 `PUT /v1/authorization/scopes`，传入 `scope` 和 `archived: true`。服务令牌需具有 `authz.scopes.write`。日常鉴权由应用后端读取真实资源，资源可直接参与决策。
 
-项目发起 `POST /v1/authorization/check` 时，HTTP `Authorization` 头携带**项目服务令牌**。请求中的用户身份取自已验证会话，目标组织和范围取自项目数据库。
+项目发起 `POST /v1/authorization/check` 时，HTTP `Authorization` 头携带**项目服务令牌**。请求中的用户身份取自已验证会话，资源属性取自项目后端的可信数据源。
 
 ```json
 {
   "subject": {"issuer": "http://127.0.0.1:8080/realms/maggot-iam", "subject": "已验证的用户 sub"},
-  "orgId": "lab-a",
   "permission": "shiku:sample.read",
-  "target": {"type": "workspace", "id": "vault-a"}
+  "target": {"type": "workspace", "id": "vault-a"},
+  "resourceAttributes": {"published": true}
 }
 ```
 
-正常决策返回 `200`、`allowed` 和 `decisionId`。权限拒绝也返回 `200`，此时 `allowed=false`。服务凭据无效返回 `401`，服务试图查询其他项目或未入白名单的组织时返回 `403`。项目应在 IAM 检查失败时中止受保护操作。批量接口 `POST /v1/authorization/batch-check` 在同一 `subject`、`orgId` 下接收 1–50 项 `checks`，按原顺序返回决策。
+正常决策返回 `200`、`allowed` 和 `decisionId`。权限拒绝也返回 `200`，此时 `allowed=false`。服务凭据无效返回 `401`，服务试图查询其他应用时返回 `403`。项目应在 IAM 检查失败时中止受保护操作。批量接口 `POST /v1/authorization/batch-check` 在同一 `subject` 下接收 1–50 项 `checks`，按原顺序返回决策。
+
+旧客户端仍按原登记和 `orgId` 检查，数据库迁移保留原授权。先建立同等 ABAC 规则，再使用 `put_query_client` 省略 `organizations` 切换。路由、既有字段和响应格式继续可用，ABAC 客户端可直接移除 `orgId`。详细规则及命令见 [ABAC 设计](docs/iam-design.md)。
 
 ## 配置与运行
 
@@ -95,14 +95,14 @@ cargo run --locked -- bootstrap-platform-admin '替换为用户 ID'
 | `IAM_OIDC_ISSUER` | 精确匹配的 OIDC issuer。发现文档提供 JWKS 与登录相关端点。 |
 | `IAM_WEB_ORIGIN` | 启用浏览器页面并指定网站 origin。公开环境使用 HTTPS。 |
 | `IAM_WEB_CLIENT_ID`、`IAM_WEB_CLIENT_SECRET` | 网站的 OIDC 客户端。默认 ID 为 `maggot-web`，HTTPS 部署使用保密客户端。 |
-| `IAM_ADMIN_ACR` | 管理员要求的认证强度，默认 `2`。网页默认要求相同的强度。 |
-| `IAM_WEB_REQUIRE_MFA` | 默认启用网页双因素认证。设为 `0` 可由 IdP 决定普通用户的认证强度，后台仍强制校验 `IAM_ADMIN_ACR`。 |
-| `IAM_KEYCLOAK_TOTP` | 设为 `0` 时隐藏 Keycloak 专用的验证器设置入口，适用于其他 OIDC 提供方。 |
+| `IAM_ADMIN_ACR` | 管理员后台要求的认证强度，默认 `2`。 |
+| `IAM_WEB_REQUIRE_MFA` | 普通账号默认可选双因素。设为 `1` 可要求所有网页会话达到 `IAM_ADMIN_ACR`，包括注册后进入账号页之前。 |
+| `IAM_KEYCLOAK_TOTP` | 设为 `0` 时隐藏 Keycloak 专用的密码、邮箱和验证器入口，适用于其他 OIDC 提供方。 |
 | `IAM_ADMIN_CLIENT_ID`、`IAM_ADMIN_AUDIENCE`、`IAM_QUERY_AUDIENCE` | 管理 API 和项目鉴权的独立令牌边界。默认分别为 `maggot-admin`、`maggot-admin-api`、`maggot-authz-api`。 |
 | `IAM_KEYCLOAK_SYNC_CLIENT_ID`、`IAM_KEYCLOAK_SYNC_CLIENT_SECRET` | 可选的账号状态同步服务账号。配置后，IAM 停用或启用的账号状态通过事务发件箱同步至 Keycloak。停用同时触发 Keycloak 注销，失败自动重试。 |
 | `IAM_LISTEN`、`IAM_ALLOW_LOOPBACK_HTTP` | 默认监听 `127.0.0.1:3000`。HTTP issuer 和网站 origin 只在显式开启时允许使用回环地址。 |
 
-授权查询在一条 SQL 里核验项目凭据范围、成员状态和权限，单条与批量使用同一规则。角色撤销、组织成员停用和应用停用提交后，新查询读取更新后的状态。Keycloak 公钥经缓存复用，登录和注册依赖 IdP。
+授权查询在一条 SQL 里核验项目凭据、主体状态和权限，单条与批量使用同一规则。撤销属性、停用规则或停用账号提交后，新查询读取更新后的状态。Keycloak 公钥经缓存复用，登录和注册依赖 IdP。
 
 生产环境使用 HTTPS 反向代理、独立的 Keycloak 和 PostgreSQL 实例，以及保密客户端凭据。将 Keycloak 客户端的回调和退出 URI 精确配置为网站的 `/oidc/callback` 和 `/`。要在其他应用发起统一退出时清理本网站会话，将 Keycloak Backchannel Logout URL 配置为网站的 `/oidc/backchannel-logout`。为公开注册配置邮件验证、登录保护及网关限流。账号同步服务账号仅授予更新和登出目标用户所需的 Keycloak 管理权限。 [Keycloak Server Administration Guide](https://www.keycloak.org/docs/latest/server_admin/) · [OIDC Back-Channel Logout](https://openid.net/specs/openid-connect-backchannel-1_0.html)
 
@@ -126,12 +126,17 @@ curl --fail --retry 8 --retry-delay 5 https://iam.shitpool.click/health/ready
 
 入口同步预留独立的 Caddy 路由 ID，在石库的 Caddy 重建后恢复 IAM 路由。Keycloak 的管理路径由入口限制为内部使用。首次注册一位平台管理员后，从 Keycloak 内部管理接口取得该账号的 OIDC `sub`，在 `maggot-iam` 项目的运行容器内执行 `maggot-iam bootstrap-platform-admin <sub>`。开发预览账号与生产账号分别管理。 [Docker Compose 生产部署](https://docs.docker.com/compose/how-tos/production/) · [Keycloak 反向代理配置](https://www.keycloak.org/server/reverseproxy)
 
+#### 已有 Keycloak Realm 的升级
+
+Keycloak 启动时跳过已存在的 Realm。现有实例升级前，在 Keycloak 的认证设置中关闭 `CONFIGURE_TOTP` 的默认动作并保留启用状态。确保 `UPDATE_PASSWORD`、`UPDATE_EMAIL`、`VERIFY_EMAIL` 和 `delete_credential` 已注册并启用，且均未设为默认动作。将用户资料中的 `firstName`、`lastName` 和 `email` 设置为可选。按 [新版 Realm](keycloak/maggot-iam-realm.json) 在 `Maggot credentials` 下新增 `Maggot enrolled OTP` 条件流程，放在管理员 LoA 2 分支之后。保留原有签名密钥、账号凭据和管理设置。已有账号被单独分配的必做动作仍按账号处理。 [Keycloak Realm 导入](https://www.keycloak.org/server/importExport) · [Keycloak 认证流程](https://www.keycloak.org/docs/latest/server_admin/)
+
 ## 验证
 
 ```powershell
 cargo fmt --all -- --check
 cargo check --locked --all-targets
 node --check web/admin.js
+node --check web/account.js
 ```
 
 集成测试使用真实 PostgreSQL 和临时 OIDC 签名服务。对独立测试库账号授予 `CREATEDB`，设置 `DATABASE_URL` 后执行以下命令。

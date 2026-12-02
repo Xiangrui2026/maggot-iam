@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
+mod profile;
+
 use crate::{
     AppState, admin,
     auth::{BrowserEndpoints, endpoint},
@@ -45,7 +47,7 @@ impl Config {
             secret: None,
             secure: false,
             keycloak_totp: true,
-            require_mfa: true,
+            require_mfa: false,
             endpoints: Arc::new(OnceCell::new()),
         }
     }
@@ -77,7 +79,7 @@ impl Config {
             client_id,
             secret,
             keycloak_totp: env::var("IAM_KEYCLOAK_TOTP").as_deref() != Ok("0"),
-            require_mfa: env::var("IAM_WEB_REQUIRE_MFA").as_deref() != Ok("0"),
+            require_mfa: env::var("IAM_WEB_REQUIRE_MFA").as_deref() == Ok("1"),
             endpoints: Arc::new(OnceCell::new()),
         }))
     }
@@ -112,10 +114,13 @@ impl Config {
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .merge(profile::routes())
         .route("/", get(home))
         .route("/login", get(login))
         .route("/register", get(register))
         .route("/security/totp", get(totp))
+        .route("/security/password", get(password))
+        .route("/security/email", get(email))
         .route("/logout", post(logout))
         .route("/oidc/callback", get(callback))
         .route("/oidc/backchannel-logout", post(backchannel_logout))
@@ -143,6 +148,7 @@ fn config(state: &AppState) -> Result<&Config, ApiError> {
 
 struct Session {
     identity: Identity,
+    principal_id: Uuid,
     name: Option<String>,
     acr: Option<String>,
     csrf: String,
@@ -155,20 +161,23 @@ async fn session(state: &AppState, headers: &HeaderMap) -> Result<Option<Session
         return Ok(None);
     };
     let hash = digest(cookie);
-    let record: Option<(String, String, Option<String>, Option<String>, String)> = sqlx::query_as(
-        "SELECT session.issuer, session.subject, session.display_name, session.acr, session.csrf
+    let record: Option<(String, String, Uuid, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT session.issuer, session.subject, principal.id, session.display_name, session.acr, session.csrf
            FROM browser_sessions session
            JOIN identity_links link ON (link.issuer, link.subject) = (session.issuer, session.subject)
            JOIN principals principal ON principal.id = link.principal_id
           WHERE session.id_hash = $1 AND session.expires_at > now() AND principal.enabled AND principal.kind = 'user'",
     ).bind(&hash).fetch_optional(&state.db).await?;
-    Ok(record.map(|(issuer, subject, name, acr, csrf)| Session {
-        identity: Identity { issuer, subject },
-        name,
-        acr,
-        csrf,
-        hash,
-    }))
+    Ok(
+        record.map(|(issuer, subject, principal_id, name, acr, csrf)| Session {
+            identity: Identity { issuer, subject },
+            principal_id,
+            name,
+            acr,
+            csrf,
+            hash,
+        }),
+    )
 }
 
 fn get_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -212,6 +221,8 @@ enum Flow {
     Admin,
     Register,
     Totp,
+    Password,
+    Email,
 }
 
 async fn login(
@@ -236,13 +247,29 @@ async fn register(State(state): State<AppState>, headers: HeaderMap) -> Result<R
 }
 
 async fn totp(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    if !config(&state)?.keycloak_totp {
+    account_action(&state, &headers, Flow::Totp).await
+}
+
+async fn password(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    account_action(&state, &headers, Flow::Password).await
+}
+
+async fn email(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    account_action(&state, &headers, Flow::Email).await
+}
+
+async fn account_action(
+    state: &AppState,
+    headers: &HeaderMap,
+    flow: Flow,
+) -> Result<Response, ApiError> {
+    if !config(state)?.keycloak_totp {
         return Err(ApiError::NotFound);
     }
-    if session(&state, &headers).await?.is_none() {
+    if session(state, headers).await?.is_none() {
         return Ok(redirect("/login"));
     }
-    start(&state, &headers, Flow::Totp).await
+    start(state, headers, flow).await
 }
 
 async fn start(state: &AppState, headers: &HeaderMap, flow: Flow) -> Result<Response, ApiError> {
@@ -255,7 +282,7 @@ async fn start(state: &AppState, headers: &HeaderMap, flow: Flow) -> Result<Resp
     let destination = match flow {
         Flow::Admin => "admin",
         Flow::Register => "register",
-        Flow::Login | Flow::Totp => "account",
+        Flow::Login | Flow::Totp | Flow::Password | Flow::Email => "account",
     };
 
     let mut tx = state.db.begin().await?;
@@ -289,8 +316,14 @@ async fn start(state: &AppState, headers: &HeaderMap, flow: Flow) -> Result<Resp
             Flow::Register => {
                 query.append_pair("prompt", "create");
             }
-            Flow::Totp => {
-                query.append_pair("kc_action", "CONFIGURE_TOTP");
+            Flow::Totp | Flow::Password | Flow::Email => {
+                let action = match flow {
+                    Flow::Totp => "CONFIGURE_TOTP",
+                    Flow::Password => "UPDATE_PASSWORD",
+                    _ => "UPDATE_EMAIL",
+                };
+                query.append_pair("kc_action", action);
+                query.append_pair("max_age", "0");
             }
             Flow::Login | Flow::Admin => {}
         }
@@ -531,20 +564,9 @@ async fn backchannel_logout(
 }
 
 async fn home(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let web = config(&state)?;
+    config(&state)?;
     let body = if let Some(account) = session(&state, &headers).await? {
-        let name = account.name.as_deref().unwrap_or(&account.identity.subject);
-        include_str!("../web/account.html")
-            .replace("{{csrf}}", &account.csrf)
-            .replace(
-                "{{security}}",
-                if web.keycloak_totp {
-                    r#"<a class="button secondary" href="/security/totp">设置双因素认证</a>"#
-                } else {
-                    ""
-                },
-            )
-            .replace("{{name}}", &escape(name))
+        profile::account_page(&state, &account).await?
     } else {
         include_str!("../web/index.html").to_owned()
     };
@@ -654,7 +676,7 @@ fn secure(mut response: Response) -> Response {
         ("x-content-type-options", "nosniff"),
         (
             "content-security-policy",
-            "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         ),
     ] {
         response
