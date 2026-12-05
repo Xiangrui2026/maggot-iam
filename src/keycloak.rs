@@ -6,6 +6,8 @@ use serde::Deserialize;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+pub mod directory;
+
 pub struct AccountSync {
     issuer: String,
     token_url: Url,

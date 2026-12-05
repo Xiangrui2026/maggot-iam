@@ -236,7 +236,7 @@ async fn browser_policy_flow(db: PgPool) {
         .await
         .unwrap();
     let app = router(AppState {
-        db,
+        db: db.clone(),
         oidc: OidcVerifier::new(idp.issuer.clone(), true).unwrap(),
         admin_audience: ADMIN_AUD.into(),
         admin_client: ADMIN_CLIENT.into(),
@@ -474,6 +474,32 @@ async fn browser_policy_flow(db: PgPool) {
     let data: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(data["counts"]["applications"], 1);
     assert_eq!(data["counts"]["principals"], 2);
+
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at)
+        SELECT gen_random_uuid(), 'user', 'directory-' || n, now() + n * interval '1 sec'
+        FROM generate_series(1, 26) n",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let (status, headers, body) = web_request(&app, get("/admin/accounts?q=directory-")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-store");
+    let accounts: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(accounts["total"], 26);
+    assert_eq!(accounts["accounts"].as_array().unwrap().len(), 25);
+    assert_eq!(accounts["accounts"][0]["name"], "directory-26");
+    let (_, _, body) = web_request(&app, get("/admin/accounts?q=directory-&page=2")).await;
+    let accounts: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(accounts["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(accounts["accounts"][0]["name"], "directory-1");
+    let request = Request::builder()
+        .uri("/admin/accounts")
+        .header("cookie", &user_cookie)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(web_request(&app, request).await.0, StatusCode::FORBIDDEN);
 
     let token = idp.sign(&json!({"iss": idp.issuer, "aud": "maggot-web", "sub": "operator", "sid": "operator-session",
         "iat": chrono::Utc::now().timestamp(), "jti": "logout-test", "events": {"http://schemas.openid.net/event/backchannel-logout": {}}}));

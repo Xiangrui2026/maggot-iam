@@ -12,6 +12,8 @@ services:
       IAM_OIDC_ISSUER: https://${IAM_SITE:?Set the IAM public hostname}/identity/realms/maggot-iam
       IAM_WEB_ORIGIN: https://${IAM_SITE:?Set the IAM public hostname}
       IAM_WEB_CLIENT_SECRET: ${IAM_WEB_CLIENT_SECRET:?Set the confidential web client secret}
+      IAM_KEYCLOAK_DIRECTORY_ADMIN_BASE: http://maggot-iam-keycloak:8080/identity
+      IAM_KEYCLOAK_DIRECTORY_SECRET: ${IAM_KEYCLOAK_DIRECTORY_SECRET:?Set the Keycloak directory client secret}
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

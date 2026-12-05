@@ -33,6 +33,9 @@ if [[ ! -f $env_file ]]; then
 fi
 grep -Fxq "IAM_SITE=$site" "$env_file"
 grep -Fxq "IAM_INGRESS_SUBNET=$subnet" "$env_file"
+if ! grep -q '^IAM_KEYCLOAK_DIRECTORY_SECRET=' "$env_file"; then
+    printf '\nIAM_KEYCLOAK_DIRECTORY_SECRET=%s\n' "$(openssl rand -hex 32)" >> "$env_file"
+fi
 
 if ! docker image inspect "$image:$revision" "$image-keycloak:$revision" >/dev/null 2>&1; then
     if ! { docker pull --quiet "$image:$revision" && docker pull --quiet "$image-keycloak:$revision"; }; then
@@ -68,7 +71,7 @@ docker pull --quiet postgres:17
     'http://maggot-iam-keycloak:8080/identity/realms/maggot-iam/.well-known/openid-configuration' \
     | jq -e --arg issuer "https://$site/identity/realms/maggot-iam" '.issuer == $issuer'
 
-for operation in optional-otp account-console; do
+for operation in optional-otp account-console account-directory; do
     marker="$deployment/.realm-$operation-v1"
     if [[ -f $marker ]]; then
         continue

@@ -126,6 +126,7 @@ pub fn routes() -> Router<AppState> {
         .route("/oidc/backchannel-logout", post(backchannel_logout))
         .route("/admin", get(admin_page))
         .route("/admin/data", get(admin_data))
+        .route("/admin/accounts", get(admin_accounts))
         .route("/admin/commands", post(admin_action))
         .route(
             "/assets/site.css",
@@ -666,6 +667,32 @@ async fn admin_data(
     let account = admin_session(&state, &headers).await?;
     let data = admin::browser_dashboard(&state.db, &account.identity).await?;
     Ok(secure(Json(data).into_response()))
+}
+
+#[derive(Deserialize)]
+struct AccountsQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    page: u32,
+}
+
+async fn admin_accounts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AccountsQuery>,
+) -> Result<Response, ApiError> {
+    admin_session(&state, &headers).await?;
+    let search = query.q.trim();
+    if search.len() > 255 {
+        return Err(ApiError::BadRequest("Account search is too long"));
+    }
+    let result: Value = sqlx::query_scalar(include_str!("../sql/admin_accounts.sql"))
+        .bind(search)
+        .bind(i64::from(query.page.saturating_sub(1)) * 25)
+        .fetch_one(&state.db)
+        .await?;
+    Ok(secure(Json(result).into_response()))
 }
 
 async fn admin_action(

@@ -6,7 +6,7 @@
   <meta name="csrf-token" content="{{csrf}}">
   <title>管理后台 · Maggot IAM</title>
   <link rel="stylesheet" href="/assets/site.css">
-  <script defer src="/assets/admin.js"></script>
+  <script defer src="/assets/admin.js?v=2"></script>
 </head>
 <body class="admin-page">
   <aside class="sidebar">
@@ -67,8 +67,16 @@
         <section class="card table-card"><header><h2>已登记权限</h2></header><div id="permission-table" class="table-scroll"></div></section>
       </section>
       <section data-panel="principals" hidden>
-        <div class="page-heading"><div><h1>账号</h1><p>查看已登录账号和服务主体。平台管理员自动满足所有主体属性条件。</p></div></div>
-        <section class="card table-card"><header><h2>账号与服务主体</h2></header><div id="principal-table" class="table-scroll"></div></section>
+        <div class="page-heading"><div><h1>账号</h1><p>查看已注册用户和服务主体。平台管理员自动满足所有主体属性条件。</p></div></div>
+        <form id="account-search" class="page-heading" role="search">
+          <label>搜索账号<input name="q" type="search" placeholder="账号名称或 ID" maxlength="85"></label>
+          <div class="record-actions"><button class="button primary" type="submit">搜索</button><button class="button secondary" type="button" id="account-refresh">刷新</button></div>
+        </form>
+        <section class="card table-card"><header><h2>账号与服务主体</h2></header><div id="principal-table" class="table-scroll"><p class="empty">正在加载账号…</p></div></section>
+        <div class="page-heading">
+          <p id="account-page-status" aria-live="polite"></p>
+          <div class="record-actions"><button class="button secondary" type="button" id="account-previous" disabled>上一页</button><button class="button secondary" type="button" id="account-next" disabled>下一页</button></div>
+        </div>
       </section>
       <section data-panel="attributes" hidden>
         <div class="page-heading"><div><h1>属性</h1><p>主体属性由 IAM 管理，资源属性由项目后端提供。</p></div></div>

@@ -17,11 +17,8 @@ SELECT jsonb_build_object(
         SELECT app_id, client_id, subject, enabled, uses_abac FROM query_clients ORDER BY app_id, client_id LIMIT 100
     ) row), '[]'::jsonb),
     'principals', COALESCE((SELECT jsonb_agg(row) FROM (
-        SELECT principal.id, principal.kind, principal.enabled, principal.display_name AS name,
-               (SELECT link.subject FROM identity_links link WHERE link.principal_id = principal.id ORDER BY link.issuer, link.subject LIMIT 1) AS subject,
-               EXISTS (SELECT 1 FROM identity_links link JOIN platform_admins admin USING (issuer, subject)
-                       WHERE link.principal_id = principal.id) AS platform_admin
-        FROM principals principal ORDER BY principal.display_name NULLS LAST, principal.id LIMIT 100
+        SELECT id, kind, enabled, name, subject, platform_admin
+        FROM admin_principals ORDER BY created_at DESC NULLS LAST, id LIMIT 100
     ) row), '[]'::jsonb),
     'attributes', COALESCE((SELECT jsonb_agg(row) FROM (
         SELECT app_id, source, key, value_type FROM attribute_definitions ORDER BY app_id, source, key LIMIT 200

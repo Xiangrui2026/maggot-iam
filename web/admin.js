@@ -2,7 +2,16 @@ const csrf = document.querySelector('meta[name="csrf-token"]').content;
 const statusBox = document.querySelector('#status');
 const assignmentForm = document.querySelector('#attribute-assignment');
 const policyForm = document.querySelector('#policy-form');
+const accountPanel = document.querySelector('[data-panel="principals"]');
+const accountSearch = document.querySelector('#account-search');
+const accountPrevious = document.querySelector('#account-previous');
+const accountNext = document.querySelector('#account-next');
+const accountStatus = document.querySelector('#account-page-status');
 let dashboard;
+let accountPage = 1;
+let accountQuery = '';
+let accountRequest;
+let accountResults;
 
 const actions = {
   bootstrap_platform_admin: '初始化平台管理员', register_application: '登记应用',
@@ -30,6 +39,7 @@ function showPanel() {
     else link.removeAttribute('aria-current');
   }
   for (const panel of document.querySelectorAll('[data-panel]')) panel.hidden = panel.dataset.panel !== active;
+  if (active === 'principals') refreshAccounts();
 }
 
 function element(tag, text, className) {
@@ -98,7 +108,6 @@ function actionButton(label, handler) {
 function render(data) {
   dashboard = data;
   const status = value => value ? '已启用' : '已停用';
-  const principalName = row => row.name || row.subject || row.id;
   const names = new Map(data.principals.map(row => [row.id, principalName(row)]));
   const auditRow = row => [dateFormat.format(new Date(row.occurred_at)), actions[row.action] || row.action, row.actor_subject, details(row.details)];
   for (const metric of document.querySelectorAll('[data-count]')) metric.textContent = data.counts[metric.dataset.count];
@@ -109,13 +118,6 @@ function render(data) {
   table('permission-table', ['应用', '权限键', '资源类型'], data.permissions.map(row => [row.app_id, row.key, row.target_types.join('、')]), '尚未登记权限。');
   table('attributes-table', ['应用', '来源', '属性键', '值类型'], data.attributes.map(row => [row.app_id, sourceNames[row.source], row.key, typeNames[row.value_type]]), '尚未定义属性。');
   table('assignments-table', ['应用', '主体', '属性键', '值'], data.assignments.map(row => [row.app_id, names.get(row.principal_id) || row.principal_id, row.key, JSON.stringify(row.value)]), '尚未分配主体属性。');
-  table('principal-table', ['账号', 'IAM 主体 ID', '类型', '状态', '操作'], data.principals.map(row => [
-    principalName(row), row.id, row.platform_admin ? '平台管理员' : row.kind === 'user' ? '用户' : '服务账号', status(row.enabled),
-    actionButton(row.enabled ? '停用' : '启用', async () => {
-      if (row.enabled && !window.confirm('停用此主体并结束其 Maggot IAM 网页会话？')) return;
-      await submit({operation: 'set_principal_enabled', principalId: row.id, enabled: !row.enabled});
-    }),
-  ]), '用户首次登录后会出现在此处。');
   table('policies-table', ['应用', '规则键', '权限键', '条件', '状态', '操作'], data.policies.map(row => [
     row.app_id, row.key, row.permission, details(row.conditions), status(row.enabled),
     policyActions(row),
@@ -125,6 +127,54 @@ function render(data) {
     setOptions(select, data[source].map(row => [row.id, source === 'principals' ? principalName(row) : `${row.name} · ${row.id}`]));
   }
   contextOptions();
+}
+
+function principalName(row) {
+  return row.name || row.subject || row.id;
+}
+
+async function readAccounts(replace = false) {
+  if (accountRequest && !replace) return;
+  accountRequest?.abort();
+  const request = new AbortController();
+  accountRequest = request;
+  const query = new URLSearchParams({page: accountPage, q: accountQuery});
+  try {
+    const response = await fetch(`/admin/accounts?${query}`, {cache: 'no-store', signal: request.signal});
+    if (request.signal.aborted) return;
+    if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? '会话已失效，请重新登录。' : '暂时无法读取账号列表。');
+    const data = await response.json();
+    if (request.signal.aborted) return;
+    const lastPage = Math.max(1, Math.ceil(data.total / 25));
+    if (accountPage > lastPage) {
+      accountPage = lastPage;
+      return readAccounts(true);
+    }
+    const results = JSON.stringify(data.accounts);
+    if (results !== accountResults) {
+      accountResults = results;
+      table('principal-table', ['账号', 'IAM 主体 ID', '类型', '状态', '注册时间', '操作'], data.accounts.map(row => [
+        principalName(row), row.id, row.platform_admin ? '平台管理员' : row.kind === 'user' ? '用户' : '服务账号',
+        row.enabled ? '已启用' : '已停用', row.created_at ? dateFormat.format(new Date(row.created_at)) : '—',
+        actionButton(row.enabled ? '停用' : '启用', async () => {
+          if (row.enabled && !window.confirm('停用此主体并结束其 Maggot IAM 网页会话？')) return;
+          await submit({operation: 'set_principal_enabled', principalId: row.id, enabled: !row.enabled});
+        }),
+      ]), '没有找到符合条件的账号。');
+    }
+    const summary = `共 ${data.total} 个账号 · 第 ${accountPage} / ${lastPage} 页`;
+    if (accountStatus.textContent !== summary) accountStatus.textContent = summary;
+    accountPrevious.disabled = accountPage <= 1;
+    accountNext.disabled = accountPage >= lastPage;
+  } catch (error) {
+    if (!request.signal.aborted) accountStatus.textContent = error.message;
+  } finally {
+    if (accountRequest === request) accountRequest = undefined;
+  }
+}
+
+function refreshAccounts() {
+  if (!document.hidden && !accountPanel.hidden) readAccounts();
 }
 
 function policyActions(row) {
@@ -156,6 +206,7 @@ async function submit(payload) {
     const issue = await response.json().catch(() => ({}));
     throw new Error(response.status === 401 || response.status === 403 ? '权限不足或会话已失效。' : `保存失败。${issue.message ? ' ' + issue.message : ''}`);
   }
+  if (!accountPanel.hidden) await readAccounts(true);
   try { await readDashboard(); showStatus('操作已保存。'); }
   catch (error) { showStatus(`操作已保存。${error.message}`, true); }
 }
@@ -193,5 +244,16 @@ for (const form of document.querySelectorAll('form[data-command]')) {
 assignmentForm.elements.appId.addEventListener('change', contextOptions);
 policyForm.elements.appId.addEventListener('change', contextOptions);
 window.addEventListener('hashchange', showPanel);
+document.addEventListener('visibilitychange', refreshAccounts);
+window.setInterval(refreshAccounts, 15000);
+accountSearch.addEventListener('submit', event => {
+  event.preventDefault();
+  accountQuery = accountSearch.elements.q.value.trim();
+  accountPage = 1;
+  readAccounts(true);
+});
+document.querySelector('#account-refresh').addEventListener('click', () => readAccounts(true));
+accountPrevious.addEventListener('click', () => { accountPage--; readAccounts(true); });
+accountNext.addEventListener('click', () => { accountPage++; readAccounts(true); });
 showPanel();
 readDashboard().catch(error => showStatus(error.message, true));

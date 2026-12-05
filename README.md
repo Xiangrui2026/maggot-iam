@@ -100,6 +100,7 @@ cargo run --locked -- bootstrap-platform-admin '替换为用户 ID'
 | `IAM_KEYCLOAK_TOTP` | 设为 `0` 时隐藏 Keycloak 专用的密码、邮箱和验证器入口，适用于其他 OIDC 提供方。 |
 | `IAM_ADMIN_CLIENT_ID`、`IAM_ADMIN_AUDIENCE`、`IAM_QUERY_AUDIENCE` | 管理 API 和项目鉴权的独立令牌边界。默认分别为 `maggot-admin`、`maggot-admin-api`、`maggot-authz-api`。 |
 | `IAM_KEYCLOAK_SYNC_CLIENT_ID`、`IAM_KEYCLOAK_SYNC_CLIENT_SECRET` | 可选的账号状态同步服务账号。配置后，IAM 停用或启用的账号状态通过事务发件箱同步至 Keycloak。停用同时触发 Keycloak 注销，失败自动重试。 |
+| `IAM_KEYCLOAK_DIRECTORY_ADMIN_BASE`、`IAM_KEYCLOAK_DIRECTORY_SECRET` | 启用 Keycloak 账号目录。生产部署在内部网络配置只读服务账号并自动补录，用户注册后即可进入后台账号列表。在现有账号列表中可按名称或 ID 搜索。 |
 | `IAM_LISTEN`、`IAM_ALLOW_LOOPBACK_HTTP` | 默认监听 `127.0.0.1:3000`。HTTP issuer 和网站 origin 只在显式开启时允许使用回环地址。 |
 
 授权查询在一条 SQL 里核验项目凭据、主体状态和权限，单条与批量使用同一规则。撤销属性、停用规则或停用账号提交后，新查询读取更新后的状态。Keycloak 公钥经缓存复用，登录和注册依赖 IdP。

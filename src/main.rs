@@ -79,6 +79,7 @@ async fn main() -> Result<()> {
     }
 
     let keycloak = keycloak::AccountSync::from_env(oidc.issuer())?;
+    let directory = keycloak::directory::Directory::from_env(oidc.issuer())?;
     let state = AppState {
         db,
         oidc,
@@ -96,13 +97,14 @@ async fn main() -> Result<()> {
     let address: SocketAddr = setting("IAM_LISTEN", "127.0.0.1:3000").parse()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     let sync_task = keycloak.map(|sync| tokio::spawn(sync.run(state.db.clone())));
+    let directory_task = directory.map(|directory| tokio::spawn(directory.run(state.db.clone())));
     tracing::info!(address = %listener.local_addr()?, "Maggot IAM listening");
     let result = axum::serve(listener, router(state))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await;
-    if let Some(task) = sync_task {
+    for task in [sync_task, directory_task].into_iter().flatten() {
         task.abort();
         let _ = task.await;
     }

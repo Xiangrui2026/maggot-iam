@@ -48,7 +48,7 @@ def realm_admin(address, site, settings_file):
         "application/x-www-form-urlencoded",
     )
     headers["Authorization"] = "Bearer " + token["access_token"]
-    return admin
+    return admin, settings
 
 
 def enable_optional_otp(admin, realm):
@@ -147,8 +147,74 @@ def configure_account_console(admin, realm):
     print("Keycloak account console access tokens include self-service account roles.")
 
 
+def configure_account_directory(admin, secret):
+    client_id = "maggot-iam-directory"
+
+    def find_client(name):
+        clients = admin("GET", "/clients?" + urlencode({"clientId": name}))
+        return next((client for client in clients if client["clientId"] == name), None)
+
+    desired = {
+        "clientId": client_id, "protocol": "openid-connect", "enabled": True,
+        "publicClient": False, "clientAuthenticatorType": "client-secret", "secret": secret,
+        "standardFlowEnabled": False, "implicitFlowEnabled": False,
+        "directAccessGrantsEnabled": False, "serviceAccountsEnabled": True, "fullScopeAllowed": False,
+        "defaultClientScopes": [], "optionalClientScopes": [],
+        "protocolMappers": [{
+            "name": "Directory reader role", "protocol": "openid-connect",
+            "protocolMapper": "oidc-usermodel-client-role-mapper",
+            "config": {"usermodel.clientRoleMapping.clientId": "realm-management",
+                       "claim.name": "resource_access.realm-management.roles", "multivalued": "true",
+                       "jsonType.label": "String", "access.token.claim": "true"},
+        }],
+    }
+    if find_client(client_id) is None:
+        admin("POST", "/clients", desired)
+    client = find_client(client_id)
+    client_path = f"/clients/{client['id']}"
+    if any(client.get(key) != desired[key] for key in (
+        "publicClient", "serviceAccountsEnabled", "fullScopeAllowed", "standardFlowEnabled",
+        "implicitFlowEnabled", "directAccessGrantsEnabled",
+    )):
+        raise RuntimeError("Directory client has unexpected permissions or grant types")
+
+    scope_name = "kc-admin-api"
+
+    def admin_api_scope():
+        return next((scope for scope in admin("GET", "/client-scopes") if scope["name"] == scope_name), None)
+
+    if admin_api_scope() is None:
+        admin("POST", "/client-scopes", {
+            "name": scope_name, "protocol": "openid-connect",
+            "attributes": {"include.in.token.scope": "true", "display.on.consent.screen": "false"},
+            "protocolMappers": [{
+                "name": "admin-api-audience", "protocol": "openid-connect",
+                "protocolMapper": "oidc-admin-api-audience-mapper",
+                "config": {"access.token.claim": "true", "introspection.token.claim": "true"},
+            }],
+        })
+    scope = admin_api_scope()
+    if scope["id"] not in {row["id"] for row in admin("GET", client_path + "/default-client-scopes")}:
+        admin("PUT", f"{client_path}/default-client-scopes/{scope['id']}")
+
+    management = find_client("realm-management")
+    role = admin("GET", f"/clients/{management['id']}/roles/view-users")
+    account = admin("GET", client_path + "/service-account-user")
+    for path in (
+        f"{client_path}/scope-mappings/clients/{management['id']}",
+        f"/users/{account['id']}/role-mappings/clients/{management['id']}",
+    ):
+        if role["id"] not in {row["id"] for row in admin("GET", path)}:
+            admin("POST", path, [role])
+    print("Keycloak read-only account directory client is configured.")
+
+
 if __name__ == "__main__":
     operation, address, site, settings_file, realm_file = sys.argv[1:]
-    configure = {"optional-otp": enable_optional_otp, "account-console": configure_account_console}[operation]
-    realm = json.loads(Path(realm_file).read_text(encoding="utf-8"))
-    configure(realm_admin(address, site, settings_file), realm)
+    admin, settings = realm_admin(address, site, settings_file)
+    if operation == "account-directory":
+        configure_account_directory(admin, settings["IAM_KEYCLOAK_DIRECTORY_SECRET"])
+    else:
+        configure = {"optional-otp": enable_optional_otp, "account-console": configure_account_console}[operation]
+        realm = json.loads(Path(realm_file).read_text(encoding="utf-8"))
+        configure(admin, realm)
