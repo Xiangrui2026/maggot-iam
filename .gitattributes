@@ -4,3 +4,4 @@
 Dockerfile* text eol=lf
 *.service text eol=lf
 *.timer text eol=lf
+native-idp/migrations/*.sql text eol=lf

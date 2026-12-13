@@ -1,0 +1,33 @@
+name: Rust identity provider rehearsal
+on:
+  push:
+    branches: [codex/rust-oidc]
+  pull_request:
+    paths: ['native-idp/**', '.github/workflows/native-rehearsal.yml']
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test-only
+        ports: [5432:5432]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 12
+    env:
+      DATABASE_URL: postgres://postgres:test-only@127.0.0.1/postgres
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy
+      - working-directory: native-idp
+        run: |
+          cargo +1.98.0 fmt --check
+          cargo +1.98.0 clippy --locked --all-targets -- -D warnings
+          cargo +1.98.0 test --locked --no-run
+          /usr/bin/time -v cargo +1.98.0 test --locked -- --include-ignored --test-threads=1
+      - run: cargo +1.98.0 test --locked policy_flow -- --ignored
