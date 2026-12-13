@@ -37,7 +37,10 @@ async fn remove(State(p): State<App>, h: HeaderMap, Form(f): Form<Remove>) -> Re
     credentials::throttle(&p, &format!("remove:{sub}"), 5).await?;
     let verified = credentials::password(&p, f.password, Some(encoded)).await?;
     let step = now() / 30;
-    check(equal(&credentials::otp(&key, step), &f.otp))?;
+    check(equal(
+        &credentials::otp(&p.vault.open(&sub, &key)?, step),
+        &f.otp,
+    ))?;
     let mut tx = p.db.begin().await?;
     check(sqlx::query("UPDATE native_users SET otp=NULL,last_step=-1 WHERE sub=$1 AND enabled AND password_hash=$2 AND otp=$3 AND last_step<$4 AND NOT require_otp AND EXISTS(SELECT 1 FROM native_sessions WHERE hash=$5 AND deadline>$6 AND sub=$1)")
  .bind(&sub).bind(verified).bind(key).bind(step).bind(&session).bind(now()).execute(&mut *tx).await?.rows_affected()==1)?;

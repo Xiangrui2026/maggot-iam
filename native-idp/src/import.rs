@@ -6,6 +6,10 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 struct Record {
     id: String,
     username: String,
+    first_name: Option<String>,
+    last_name: Option<String>,
+    #[serde(default)]
+    attributes: Value,
     enabled: bool,
     email: Option<String>,
     email_verified: bool,
@@ -71,7 +75,7 @@ fn otp(meta: &Value, secret: &Value) -> anyhow::Result<Vec<u8>> {
     Ok(v)
 }
 // Pre-filtered, realm-specific test export only. A single unsupported record aborts the batch.
-pub async fn load(db: &PgPool, bytes: &[u8]) -> anyhow::Result<usize> {
+pub async fn load(db: &PgPool, vault: &vault::Vault, bytes: &[u8]) -> anyhow::Result<usize> {
     let records: Vec<Record> =
         serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid fixture format"))?;
     let count = records.len();
@@ -113,11 +117,17 @@ pub async fn load(db: &PgPool, bytes: &[u8]) -> anyhow::Result<usize> {
                 .map_err(|_| anyhow::anyhow!("invalid credential"))?;
             match c.kind.as_str() {
                 "password" if phc.is_none() => phc = Some(password(&meta, &secret)?),
-                "otp" if key.is_none() => key = Some(otp(&meta, &secret)?),
+                "otp" if key.is_none() => {
+                    key = Some(
+                        vault
+                            .seal(&r.id, &otp(&meta, &secret)?)
+                            .map_err(|_| anyhow::anyhow!("OTP protection failed"))?,
+                    )
+                }
                 _ => anyhow::bail!("unsupported credential set"),
             }
         }
-        sqlx::query("INSERT INTO native_users(sub,username,email,verified,enabled,password_hash,otp,created,require_otp) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)").bind(r.id).bind(r.username).bind(r.email).bind(r.email_verified).bind(r.enabled).bind(phc.context("missing password")?).bind(key).bind(r.created_timestamp).bind(!r.required_actions.is_empty()).execute(&mut *tx).await.map_err(|_|anyhow::anyhow!("fixture insert failed"))?;
+        sqlx::query("INSERT INTO native_users(sub,username,email,verified,enabled,password_hash,otp,created,require_otp,first_name,last_name,attributes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)").bind(r.id).bind(r.username).bind(r.email).bind(r.email_verified).bind(r.enabled).bind(phc.context("missing password")?).bind(key).bind(r.created_timestamp).bind(!r.required_actions.is_empty()).bind(r.first_name).bind(r.last_name).bind(r.attributes).execute(&mut *tx).await.map_err(|_|anyhow::anyhow!("fixture insert failed"))?;
     }
     tx.commit().await?;
     Ok(count)

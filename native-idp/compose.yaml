@@ -1,0 +1,36 @@
+services:
+  identity:
+    image: ghcr.io/xiangrui2026/maggot-iam:native-${NATIVE_SHA:?}
+    restart: unless-stopped
+    environment:
+      NATIVE_MODE: production
+      NATIVE_SITE: ${IAM_SITE:?}
+    volumes:
+      - type: bind
+        source: ${NATIVE_CONFIG:?}
+        target: /run/identity
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 96m
+    cpus: 1.0
+    pids_limit: 48
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/ready"]
+      interval: 15s
+      timeout: 3s
+      retries: 4
+    networks:
+      database:
+      ingress:
+        aliases: [maggot-native, "${NATIVE_ALIAS:-maggot-native-shadow}"]
+networks:
+  database:
+    external: true
+    name: maggot-iam_database
+  ingress:
+    external: true
+    name: maggot-iam-ingress

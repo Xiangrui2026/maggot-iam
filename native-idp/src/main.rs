@@ -12,7 +12,10 @@ use base64::{
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use rand::{RngCore, rngs::OsRng};
 use rsa::{
-    RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, pkcs8::DecodePrivateKey, traits::PublicKeyParts,
+    RsaPrivateKey,
+    pkcs1::EncodeRsaPrivateKey,
+    pkcs8::{DecodePrivateKey, EncodePrivateKey},
+    traits::PublicKeyParts,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,6 +34,7 @@ mod logout;
 #[cfg(test)]
 mod tests;
 mod tokens;
+mod vault;
 
 const REALM: &str = "/identity/realms/maggot-iam";
 type App = Arc<Provider>;
@@ -38,6 +42,7 @@ struct Provider {
     db: PgPool,
     issuer: String,
     clients: HashMap<String, Client>,
+    vault: vault::Vault,
     sign: EncodingKey,
     verify: DecodingKey,
     kid: String,
@@ -154,6 +159,8 @@ fn provider(
         db,
         issuer,
         clients,
+        vault: vault::Vault::new(&Sha256::digest(key.to_pkcs8_der()?.as_bytes()))
+            .map_err(|_| anyhow::anyhow!("vault initialization failed"))?,
         sign: EncodingKey::from_rsa_der(key.to_pkcs1_der()?.as_bytes()),
         verify: DecodingKey::from_rsa_components(&n, &e)?,
         kid,
@@ -172,14 +179,41 @@ fn routes(p: App) -> Router {
         .route("/userinfo", get(tokens::info).post(tokens::info))
         .route("/logout", get(browser::logout).post(browser::end));
     let realm = Router::new()
+        .route("/account/", get(|| async { Redirect::to("/") }))
+        .route("/account", get(|| async { Redirect::to("/") }))
         .merge(account::routes())
         .route("/.well-known/openid-configuration", get(discovery))
         .nest("/protocol/openid-connect", protocol);
     Router::new()
         .merge(directory::routes())
         .nest(REALM, realm)
+        .route(
+            "/health/ready",
+            get(|State(p): State<App>| async move {
+                match sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM native_users)")
+                    .fetch_one(&p.db)
+                    .await
+                {
+                    Ok(true) => StatusCode::OK,
+                    _ => StatusCode::SERVICE_UNAVAILABLE,
+                }
+            }),
+        )
         .layer(DefaultBodyLimit::max(16384))
         .layer(axum::middleware::map_response(secure_headers))
+        .layer(axum::middleware::map_response({
+            let secure = p.issuer.starts_with("https://");
+            move |mut r: Response| async move {
+                if secure {
+                    for (k, v) in r.headers_mut().iter_mut() {
+                        if k == header::SET_COOKIE {
+                            *v = format!("{}; Secure", v.to_str().unwrap()).parse().unwrap();
+                        }
+                    }
+                }
+                r
+            }
+        }))
         .with_state(p)
 }
 async fn secure_headers(mut r: Response) -> Response {
@@ -217,6 +251,9 @@ async fn discovery(State(p): State<App>) -> Json<Value> {
 }
 #[tokio::main(worker_threads = 2)]
 async fn main() -> anyhow::Result<()> {
+    if std::env::var("NATIVE_MODE").as_deref() == Ok("production") {
+        return production().await;
+    }
     // A separate, loopback-only rehearsal. Never inherit the production DATABASE_URL.
     let dsn = std::env::var("NATIVE_TEST_DATABASE_URL")?;
     let url = Url::parse(&dsn)?;
@@ -233,20 +270,24 @@ async fn main() -> anyhow::Result<()> {
         .connect(&dsn)
         .await?;
     sqlx::migrate!().run(&db).await?;
-    if std::env::args().nth(1).as_deref() == Some("import-fixtures") {
-        let bytes = std::fs::read(std::env::var("NATIVE_FIXTURES")?)?;
-        println!(
-            "Imported {} fixture accounts",
-            import::load(&db, &bytes).await?
-        );
-        return Ok(());
-    }
     let p = provider(
         db.clone(),
         format!("http://127.0.0.1:9191{REALM}"),
         clients,
         key,
     )?;
+    if std::env::args().nth(1).as_deref() == Some("import-fixtures") {
+        let bytes = std::fs::read(std::env::var("NATIVE_FIXTURES")?)?;
+        println!(
+            "Imported {} fixture accounts",
+            import::load(&db, &p.vault, &bytes).await?
+        );
+        return Ok(());
+    }
+    serve(p, "127.0.0.1:9191").await
+}
+async fn serve(p: App, listen: &str) -> anyhow::Result<()> {
+    let db = p.db.clone();
     tokio::spawn(logout::run(p.clone()));
     tokio::spawn(async move {
         loop {
@@ -268,10 +309,104 @@ async fn main() -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
     });
-    axum::serve(
-        tokio::net::TcpListener::bind("127.0.0.1:9191").await?,
-        routes(p),
-    )
-    .await?;
+    axum::serve(tokio::net::TcpListener::bind(listen).await?, routes(p)).await?;
     Ok(())
+}
+
+async fn production() -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let read = |name: &str| std::fs::read(format!("/run/identity/{name}"));
+    let dsn = String::from_utf8(read("database")?)?;
+    let url = Url::parse(dsn.trim())?;
+    ensure!(
+        url.scheme() == "postgres"
+            && url.path() == "/native_identity"
+            && url.username() == "native_identity"
+            && url.host_str() == Some("postgres")
+            && url.query().is_none()
+    );
+    let site = std::env::var("NATIVE_SITE")?;
+    ensure!(
+        site.bytes()
+            .all(|v| v.is_ascii_alphanumeric() || b".-".contains(&v))
+            && !site.is_empty()
+    );
+    let key = RsaPrivateKey::read_pkcs8_pem_file("/run/identity/signing.pem")?;
+    let clients: HashMap<String, Client> = serde_json::from_slice(&read("clients.json")?)?;
+    ensure!(clients.get("maggot-web").is_some_and(|c| {
+        c.secret_hash.is_some()
+            && c.redirects
+                .contains(&format!("https://{site}/oidc/callback"))
+    }));
+    ensure!(
+        clients
+            .values()
+            .flat_map(|c| c.redirects.iter().chain(&c.logout).chain(&c.backchannel))
+            .all(|v| v.starts_with("https://"))
+    );
+    let db = PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(std::time::Duration::from_secs(3))
+        .connect(dsn.trim())
+        .await?;
+    let mut p = provider(db.clone(), format!("https://{site}{REALM}"), clients, key)?;
+    let state = Arc::get_mut(&mut p).unwrap();
+    let jwks: Value = serde_json::from_slice(&read("jwks.json")?)?;
+    let keys = jwks["keys"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid public keys"))?;
+    ensure!(
+        keys.iter()
+            .all(|k| k.get("d").is_none() && k.get("k").is_none())
+    );
+    let public = &state.jwks["keys"][0];
+    let matches: Vec<_> = keys
+        .iter()
+        .filter(|k| {
+            k["n"] == public["n"]
+                && k["e"] == public["e"]
+                && k["alg"] == "RS256"
+                && k["use"] == "sig"
+        })
+        .collect();
+    ensure!(
+        matches.len() == 1,
+        "signing key does not match deployed JWKS"
+    );
+    state.kid = matches[0]["kid"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("invalid kid"))?
+        .to_string();
+    state.jwks = jwks;
+    state.vault =
+        vault::Vault::new(&read("vault")?).map_err(|_| anyhow::anyhow!("invalid vault"))?;
+    sqlx::migrate!().run(&db).await?;
+    match std::env::args().nth(1).as_deref() {
+        Some("import") => {
+            let mut input = Vec::new();
+            use std::io::Read;
+            std::io::stdin()
+                .take(16 * 1024 * 1024)
+                .read_to_end(&mut input)?;
+            println!(
+                "Imported {} accounts",
+                import::load(&db, &state.vault, &input).await?
+            );
+            return Ok(());
+        }
+        Some("serve") => {}
+        _ => anyhow::bail!("expected import or serve"),
+    }
+    let rows = sqlx::query_as::<_, (String, Option<Vec<u8>>)>("SELECT sub,otp FROM native_users")
+        .fetch_all(&db)
+        .await?;
+    ensure!(
+        !rows.is_empty()
+            && rows
+                .iter()
+                .all(|(sub, k)| k.as_ref().is_none_or(|k| state.vault.open(sub, k).is_ok())),
+        "empty database or incorrect vault"
+    );
+    serve(p, "0.0.0.0:8080").await
 }

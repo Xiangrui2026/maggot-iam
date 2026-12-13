@@ -123,7 +123,16 @@ pub async fn auth(
     sqlx::query("INSERT INTO native_flows VALUES($1,$2,$3,$4)")
         .bind(hash(&flow))
         .bind(hash(&binding))
-        .bind(json!([q, setup]))
+        .bind(json!([
+            q,
+            setup
+                .as_ref()
+                .map(|v| p
+                    .vault
+                    .seal(&format!("flow/{flow}"), v.as_bytes())
+                    .map(|b| B64.encode(b)))
+                .transpose()?
+        ]))
         .bind(now() + 300)
         .execute(&p.db)
         .await?;
@@ -131,6 +140,9 @@ pub async fn auth(
     let mut fields = String::from(
         r#"<input name="username" placeholder="用户名" autocomplete="username" required><input type="password" name="password" placeholder="密码（至少 12 位）" required>"#,
     );
+    if register {
+        fields.push_str("<small>密码至少 12 位，姓名和双因素验证可以稍后设置。</small>");
+    }
     if !register {
         fields.push_str(r#"<input name="otp" inputmode="numeric" autocomplete="one-time-code" placeholder="已开启双因素验证时填写动态码">"#);
     }
@@ -174,7 +186,22 @@ pub struct Login {
     #[serde(rename = "rememberMe")]
     trusted: Option<String>,
 }
-pub async fn login(State(p): State<App>, h: HeaderMap, Form(f): Form<Login>) -> Result<Response> {
+pub async fn login(State(p): State<App>, h: HeaderMap, Form(f): Form<Login>) -> Response {
+    match authenticate(p, h, f).await {
+        Ok(response) => response,
+        Err(error) => {
+            let message = match error.0 {
+                "slow_down" => "请求过于频繁，请稍后再试。",
+                "server_error" => "暂时无法完成登录，请稍后再试。",
+                "interaction_required" => "请先在 IAM 账号中心完成双因素验证设置。",
+                _ => "请检查用户名、密码和动态码。若验证码已经用过，请等待下一组。",
+            };
+            let status = error.into_response().status();
+            (status, Html(format!(r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>登录未完成 · Maggot IAM</title><main style="font:16px system-ui;max-width:380px;margin:15vh auto;padding:24px"><h2>登录未完成</h2><p>{message}</p><p>请从原应用重新发起登录。</p><a href="/">返回 IAM 账号中心</a></main>"#))).into_response()
+        }
+    }
+}
+async fn authenticate(p: App, h: HeaderMap, f: Login) -> Result<Response> {
     check(h.get("origin").and_then(|s| s.to_str().ok()) == p.issuer.strip_suffix(REALM))?;
     let raw: Value = sqlx::query_scalar(
         "DELETE FROM native_flows WHERE hash=$1 AND binding=$2 AND deadline>$3 RETURNING data",
@@ -208,7 +235,10 @@ pub async fn login(State(p): State<App>, h: HeaderMap, Form(f): Form<Login>) -> 
     let verified = password(&p, f.password, old).await?;
     let step = now() / 30;
     if let Some(k) = &key {
-        if !equal(&otp(k, step), f.otp.as_deref().unwrap_or("")) {
+        if !equal(
+            &otp(&p.vault.open(&sub, k)?, step),
+            f.otp.as_deref().unwrap_or(""),
+        ) {
             return Err(Error("access_denied"));
         }
     } else if q.strong(&p) || required {
@@ -243,10 +273,16 @@ pub async fn login(State(p): State<App>, h: HeaderMap, Form(f): Form<Login>) -> 
         }
         Some("CONFIGURE_TOTP") => {
             let k = data_encoding::BASE32_NOPAD
-                .decode(setup.unwrap_or_default().as_bytes())
+                .decode(
+                    &p.vault.open(
+                        &format!("flow/{}", f.flow),
+                        &B64.decode(setup.unwrap_or_default())
+                            .map_err(|_| Error("invalid_request"))?,
+                    )?,
+                )
                 .map_err(|_| Error("invalid_request"))?;
             check(k.len() == 20 && equal(&otp(&k, step), f.new_otp.as_deref().unwrap_or("")))?;
-            secret = Some(k)
+            secret = Some(p.vault.seal(&sub, &k)?)
         }
         _ => {}
     }

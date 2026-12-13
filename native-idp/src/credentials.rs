@@ -11,11 +11,13 @@ pub fn otp(key: &[u8], step: i64) -> String {
 }
 pub async fn password(p: &App, plain: String, encoded: Option<String>) -> Result<String> {
     check(!plain.is_empty() && plain.len() <= 1024)?;
-    let permit = p
-        .workers
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Error("slow_down"))?;
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        p.workers.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| Error("slow_down"))?
+    .map_err(|_| Error("slow_down"))?;
     tokio::task::spawn_blocking(move || {
         let _guard = permit;
         let argon = Argon2::default();

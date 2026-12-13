@@ -343,9 +343,10 @@ async fn legacy_credentials_and_rollback(db: PgPool) {
  "secretData":json!({"salt":STANDARD.encode(salt),"value":STANDARD.encode(bytes)}).to_string()});
     let otp = json!({"type":"otp","credentialData":json!({"subType":"totp","digits":6,"period":30,"algorithm":"HmacSHA1"}).to_string(),"secretData":json!({"value":"12345678901234567890"}).to_string()});
     let a = json!({"id":"stable","username":"fixture","createdTimestamp":100,"enabled":true,"emailVerified":false,"credentials":[password,otp]});
+    let vault = vault::Vault::new(&[3; 32]).unwrap();
     let mut b = json!({"id":"pending","username":"pending","createdTimestamp":123,"enabled":true,"emailVerified":false,"requiredActions":["UNKNOWN"],"credentials":[password]});
     assert!(
-        import::load(&db, &serde_json::to_vec(&[&a, &b]).unwrap())
+        import::load(&db, &vault, &serde_json::to_vec(&[&a, &b]).unwrap())
             .await
             .is_err()
     );
@@ -358,8 +359,8 @@ async fn legacy_credentials_and_rollback(db: PgPool) {
     );
     b["requiredActions"] = json!(["CONFIGURE_TOTP"]);
     let bytes = serde_json::to_vec(&[a, b]).unwrap();
-    assert_eq!(import::load(&db, &bytes).await.unwrap(), 2);
-    assert!(import::load(&db, &bytes).await.is_err());
+    assert_eq!(import::load(&db, &vault, &bytes).await.unwrap(), 2);
+    assert!(import::load(&db, &vault, &bytes).await.is_err());
     let (phc, key): (String, Vec<u8>) =
         sqlx::query_as("SELECT password_hash,otp FROM native_users WHERE sub='stable'")
             .fetch_one(&db)
@@ -370,7 +371,10 @@ async fn legacy_credentials_and_rollback(db: PgPool) {
     argon2::Argon2::default()
         .verify_password(b"local-fixture-password", &h)
         .unwrap();
-    assert_eq!(credentials::otp(&key, 1), "287082");
+    assert_eq!(
+        credentials::otp(&vault.open("stable", &key).unwrap(), 1),
+        "287082"
+    );
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT require_otp AND otp IS NULL FROM native_users WHERE sub='pending'"
