@@ -188,7 +188,8 @@ pub async fn login(State(p): State<App>, h: HeaderMap, Form(f): Form<Login>) -> 
     let (q, setup): (Request, Option<String>) =
         serde_json::from_value(raw).map_err(|_| Error("invalid_request"))?;
     check(!f.username.is_empty() && f.username.len() <= 255)?;
-    throttle(&p, &format!("login:{}", f.username.to_lowercase()), 5).await?;
+    let attempt_key = format!("login:{}", f.username.to_lowercase());
+    throttle(&p, &attempt_key, 5).await?;
     throttle(&p, "all-logins", 60).await?;
     let register = q.prompt.as_deref() == Some("create");
     let denied = Error("access_denied");
@@ -286,6 +287,11 @@ pub async fn login(State(p): State<App>, h: HeaderMap, Form(f): Form<Login>) -> 
         )
         .bind(start)
         .bind(start + age)
+        .execute(&mut *tx)
+        .await?;
+    // Only a completed login clears its failure budget. Keep the aggregate limit.
+    sqlx::query("DELETE FROM native_limits WHERE name=$1")
+        .bind(hash(&attempt_key))
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

@@ -113,6 +113,14 @@ async fn browser_and_service(db: PgPool) {
         if r.status() != 303 {
             panic!("login {}", r.text().await.unwrap())
         }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM native_limits WHERE name=$1")
+                .bind(hash("login:tester"))
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            0
+        );
         assert_eq!(submit().await.unwrap().status(), 400);
         let session = r.headers()["set-cookie"].to_str().unwrap();
         assert!(session.contains(&format!("Max-Age={ttl}")));
