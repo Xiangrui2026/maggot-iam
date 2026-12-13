@@ -6,6 +6,8 @@
   "registrationAllowed": true,
   "registrationEmailAsUsername": false,
   "loginWithEmailAllowed": true,
+  "rememberMe": true,
+  "loginTheme": "maggot-iam",
   "duplicateEmailsAllowed": false,
   "bruteForceProtected": true,
   "failureFactor": 5,
@@ -15,7 +17,9 @@
   "defaultLocale": "zh-CN",
   "accessTokenLifespan": 300,
   "ssoSessionIdleTimeout": 1800,
-  "ssoSessionMaxLifespan": 28800,
+  "ssoSessionMaxLifespan": 1800,
+  "ssoSessionIdleTimeoutRememberMe": 432000,
+  "ssoSessionMaxLifespanRememberMe": 432000,
   "revokeRefreshToken": true,
   "refreshTokenMaxReuse": 0,
   "otpPolicyType": "totp",
@@ -114,6 +118,10 @@
       "fullScopeAllowed": false,
       "redirectUris": ["http://127.0.0.1:3000/oidc/callback"],
       "attributes": {"pkce.code.challenge.method": "S256", "post.logout.redirect.uris": "http://127.0.0.1:3000/", "backchannel.logout.session.required": "true"},
+      "protocolMappers": [
+        {"name": "Device session expiry", "protocol": "openid-connect", "protocolMapper": "maggot-iam-device-session-expiry",
+         "config": {"id.token.claim": "true"}}
+      ],
       "defaultClientScopes": ["profile", "acr"], "optionalClientScopes": []
     },
     {

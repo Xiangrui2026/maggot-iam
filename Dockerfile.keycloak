@@ -1,7 +1,20 @@
-FROM quay.io/keycloak/keycloak:26.8.2 AS build
+FROM quay.io/keycloak/keycloak:26.8.2 AS upstream
+
+FROM eclipse-temurin:21-jdk AS provider
+COPY --from=upstream /opt/keycloak/lib/lib/main/ /keycloak-libs/
+COPY keycloak/provider/ /provider/
+RUN mkdir /classes \
+    && javac --release 21 -cp '/keycloak-libs/*' -d /classes /provider/src/DeviceSessionExpiryMapper.java \
+    && jar --create --file /device-session.jar -C /classes . -C /provider/resources .
+
+FROM upstream AS with-provider
+COPY --from=provider --chown=keycloak:root /device-session.jar /opt/keycloak/providers/device-session.jar
+COPY --chown=keycloak:root keycloak/themes/ /opt/keycloak/themes/
+
+FROM with-provider AS build
 ENV KC_DB=postgres KC_HEALTH_ENABLED=true KC_HTTP_RELATIVE_PATH=/identity KC_HTTP_MANAGEMENT_RELATIVE_PATH=/
 RUN /opt/keycloak/bin/kc.sh build
 
-FROM quay.io/keycloak/keycloak:26.8.2
+FROM upstream
 COPY --from=build /opt/keycloak/ /opt/keycloak/
 ENV KC_DB=postgres KC_HEALTH_ENABLED=true KC_HTTP_RELATIVE_PATH=/identity KC_HTTP_MANAGEMENT_RELATIVE_PATH=/

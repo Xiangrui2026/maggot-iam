@@ -175,6 +175,7 @@ async fn browser_sign_in(
     path: &str,
     sub: &str,
     acr: &str,
+    session_lifetime: Option<i64>,
 ) -> (StatusCode, HeaderMap, String) {
     let (status, headers, _) = web_request(
         app,
@@ -195,11 +196,13 @@ async fn browser_sign_in(
         assert!(!params.contains_key("acr_values"));
     }
     let now = chrono::Utc::now().timestamp();
-    let token = idp.sign(
-        &json!({"iss": idp.issuer, "sub": sub, "aud": "maggot-web", "azp": "maggot-web",
+    let mut claims = json!({"iss": idp.issuer, "sub": sub, "aud": "maggot-web", "azp": "maggot-web",
         "iat": now, "exp": now + 300, "nonce": params["nonce"], "typ": "ID", "acr": acr,
-        "preferred_username": "<test-user>", "sid": format!("{sub}-session")}),
-    );
+        "preferred_username": "<test-user>", "sid": format!("{sub}-session")});
+    if let Some(seconds) = session_lifetime {
+        claims["iam_session_expires_at"] = json!(now + seconds);
+    }
+    let token = idp.sign(&claims);
     *idp.exchange.lock().await = Some(FixtureExchange {
         challenge: params["code_challenge"].clone(),
         token,
@@ -311,9 +314,16 @@ async fn browser_policy_flow(db: PgPool) {
     .await;
     assert!(!html.contains("href=\"/login?admin=true\""));
 
-    let (status, headers, _) = browser_sign_in(&app, &idp, "/register", "user", "1").await;
+    let (status, _, _) = browser_sign_in(&app, &idp, "/login", "expired", "1", Some(-1)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, headers, _) = browser_sign_in(&app, &idp, "/register", "user", "1", None).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(headers["location"], "/");
+    assert!(headers.get_all("set-cookie").iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            value.starts_with("maggot_session=") && value.contains("Max-Age=1800;")
+        })
+    }));
     let user_cookie = cookie(&headers, "maggot_session=");
     let account_request = || {
         Request::builder()
@@ -428,11 +438,45 @@ async fn browser_policy_flow(db: PgPool) {
             .contains("kc_action=CONFIGURE_TOTP")
     );
 
-    let (status, _, _) = browser_sign_in(&app, &idp, "/login?admin=true", "operator", "1").await;
+    let (status, _, _) = browser_sign_in(
+        &app,
+        &idp,
+        "/login?admin=true",
+        "operator",
+        "1",
+        Some(432000),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, headers, _) =
-        browser_sign_in(&app, &idp, "/login?admin=true", "operator", "2").await;
+    let (status, headers, _) = browser_sign_in(
+        &app,
+        &idp,
+        "/login?admin=true",
+        "operator",
+        "2",
+        Some(432000),
+    )
+    .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
+    let max_age = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with("maggot_session="))
+        .unwrap()
+        .split("Max-Age=")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    assert!((431990..=432000).contains(&max_age));
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM (expires_at - now())))::bigint FROM browser_sessions WHERE subject = 'operator'",
+    ).fetch_one(&db).await.unwrap();
+    assert!((431990..=432000).contains(&remaining));
     let admin_cookie = cookie(&headers, "maggot_session=");
     let get = |path: &str| {
         Request::builder()

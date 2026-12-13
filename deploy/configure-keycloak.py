@@ -209,12 +209,34 @@ def configure_account_directory(admin, secret):
     print("Keycloak read-only account directory client is configured.")
 
 
+def configure_device_sessions(admin, realm):
+    portal = next(client for client in realm["clients"] if client["clientId"] == "maggot-web")
+    mapper = next(row for row in portal["protocolMappers"] if row["protocolMapper"] == "maggot-iam-device-session-expiry")
+    clients = admin("GET", "/clients?" + urlencode({"clientId": portal["clientId"]}))
+    client, = (row for row in clients if row["clientId"] == portal["clientId"])
+    path = f"/clients/{client['id']}/protocol-mappers/models"
+    current = next((row for row in admin("GET", path) if row["name"] == mapper["name"]), None)
+    if current is None:
+        admin("POST", path, mapper)
+    elif any(current.get(key) != value for key, value in mapper.items()):
+        admin("PUT", f"{path}/{current['id']}", current | mapper)
+
+    fields = ("loginTheme", "rememberMe", "ssoSessionIdleTimeout", "ssoSessionMaxLifespan",
+              "ssoSessionIdleTimeoutRememberMe", "ssoSessionMaxLifespanRememberMe")
+    desired = {field: realm[field] for field in fields}
+    current = admin("GET", "")
+    if any(current.get(field) != value for field, value in desired.items()):
+        admin("PUT", "", desired)
+    print("Keycloak trusted device login and session lifetimes are configured.")
+
+
 if __name__ == "__main__":
     operation, address, site, settings_file, realm_file = sys.argv[1:]
     admin, settings = realm_admin(address, site, settings_file)
     if operation == "account-directory":
         configure_account_directory(admin, settings["IAM_KEYCLOAK_DIRECTORY_SECRET"])
     else:
-        configure = {"optional-otp": enable_optional_otp, "account-console": configure_account_console}[operation]
+        configure = {"optional-otp": enable_optional_otp, "account-console": configure_account_console,
+                     "device-sessions": configure_device_sessions}[operation]
         realm = json.loads(Path(realm_file).read_text(encoding="utf-8"))
         configure(admin, realm)

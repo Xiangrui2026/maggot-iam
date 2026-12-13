@@ -71,7 +71,7 @@ docker pull --quiet postgres:17
     'http://maggot-iam-keycloak:8080/identity/realms/maggot-iam/.well-known/openid-configuration' \
     | jq -e --arg issuer "https://$site/identity/realms/maggot-iam" '.issuer == $issuer'
 
-for operation in optional-otp account-console account-directory; do
+for operation in optional-otp account-console account-directory device-sessions; do
     marker="$deployment/.realm-$operation-v1"
     if [[ -f $marker ]]; then
         continue

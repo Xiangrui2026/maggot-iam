@@ -19,6 +19,7 @@ pub struct BrowserIdentity {
     pub acr: Option<String>,
     pub sid: Option<String>,
     pub issued_at: i64,
+    pub session_expires_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +44,7 @@ struct IdClaims {
     iat: i64,
     acr: Option<String>,
     sid: Option<String>,
+    iam_session_expires_at: Option<i64>,
     preferred_username: Option<String>,
     name: Option<String>,
     typ: Option<String>,
@@ -158,6 +160,7 @@ impl OidcVerifier {
             acr: claims.acr,
             sid: claims.sid,
             issued_at: claims.iat,
+            session_expires_at: claims.iam_session_expires_at,
         })
     }
 

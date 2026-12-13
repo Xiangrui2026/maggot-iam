@@ -19,6 +19,9 @@ use uuid::Uuid;
 
 mod profile;
 
+const STANDARD_SESSION_SECONDS: i64 = 30 * 60;
+const TRUSTED_SESSION_SECONDS: i64 = 5 * 24 * 60 * 60;
+
 use crate::{
     AppState, admin,
     auth::{BrowserEndpoints, endpoint},
@@ -472,6 +475,16 @@ async fn callback(
             retry_destination,
         )));
     }
+    let now = chrono::Utc::now().timestamp();
+    let expiry = profile
+        .session_expires_at
+        .unwrap_or(now + STANDARD_SESSION_SECONDS)
+        .min(now + TRUSTED_SESSION_SECONDS);
+    if expiry <= now {
+        return Ok(clear_flow(expired_login(retry_destination)));
+    }
+    let expires_at = chrono::DateTime::from_timestamp(expiry, 0).expect("bounded session expiry");
+
     let mut tx = write_transaction(&state.db).await?;
     let issuer = &profile.identity.issuer;
     let subject = &profile.identity.subject;
@@ -514,9 +527,9 @@ async fn callback(
         .execute(&mut *tx)
         .await?;
     let cookie = random_secret();
-    sqlx::query("INSERT INTO browser_sessions (id_hash, issuer, subject, display_name, acr, idp_session, csrf) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+    sqlx::query("INSERT INTO browser_sessions (id_hash, issuer, subject, display_name, acr, idp_session, csrf, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
         .bind(digest(&cookie)).bind(issuer).bind(subject).bind(&profile.name).bind(&profile.acr).bind(&profile.sid)
-        .bind(random_secret()).execute(&mut *tx).await?;
+        .bind(random_secret()).bind(expires_at).execute(&mut *tx).await?;
     tx.commit().await?;
 
     let next = if destination == "admin" {
@@ -525,7 +538,10 @@ async fn callback(
         "/"
     };
     let response = clear_flow(redirect(next));
-    Ok(with_cookie(response, &web.cookie("session", &cookie, 1800)))
+    Ok(with_cookie(
+        response,
+        &web.cookie("session", &cookie, (expiry - now) as u32),
+    ))
 }
 
 #[derive(Deserialize)]
