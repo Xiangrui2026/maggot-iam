@@ -1,9 +1,8 @@
-name: Rust identity provider rehearsal
+name: Rust identity provider
 on:
+  workflow_call:
   push:
     branches: [codex/rust-oidc]
-  pull_request:
-    paths: ['native-idp/**', '.github/workflows/native-rehearsal.yml']
 permissions:
   contents: read
 jobs:

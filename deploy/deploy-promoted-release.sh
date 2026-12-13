@@ -38,6 +38,10 @@ fi
 source_dir=$(mktemp -d "$deployment/.source.XXXXXX")
 trap 'rm -rf -- "$source_dir"' EXIT
 git --git-dir="$git_dir" archive "$revision" | tar -x -C "$source_dir"
+if [[ -f "$deployment/.native-active" ]] && ! grep -Fq '.native-active' "$source_dir/deploy/install-release.sh"; then
+    echo 'Refusing an installer that would restart the retired identity provider.' >&2
+    exit 1
+fi
 printf 'Deploying %s\n' "$revision"
 IAM_VERIFY_PUBLIC=1 bash "$source_dir/deploy/install-release.sh" "$revision" "$IAM_SITE"
 printf 'Deployed %s\n' "$revision"

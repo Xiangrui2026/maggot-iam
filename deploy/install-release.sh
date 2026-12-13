@@ -37,7 +37,9 @@ if ! grep -q '^IAM_KEYCLOAK_DIRECTORY_SECRET=' "$env_file"; then
     printf '\nIAM_KEYCLOAK_DIRECTORY_SECRET=%s\n' "$(openssl rand -hex 32)" >> "$env_file"
 fi
 
-if ! docker image inspect "$image:$revision" "$image-keycloak:$revision" >/dev/null 2>&1; then
+if [[ -f "$deployment/.native-active" ]]; then
+    docker image inspect "$image:$revision" >/dev/null 2>&1 || docker pull --quiet "$image:$revision"
+elif ! docker image inspect "$image:$revision" "$image-keycloak:$revision" >/dev/null 2>&1; then
     if ! { docker pull --quiet "$image:$revision" && docker pull --quiet "$image-keycloak:$revision"; }; then
         download=$(mktemp -d "$deployment/.images.XXXXXX")
         trap 'rm -f -- "$download/images.tar.gz" "$download/images.tar.gz.sha256"; rmdir -- "$download"' EXIT
@@ -53,7 +55,9 @@ fi
 read -r image_revision compose_sha <<< "$(docker image inspect "$image:$revision" --format \
     '{{index .Config.Labels "org.opencontainers.image.revision"}} {{index .Config.Labels "io.maggotiam.compose-sha256"}}')"
 [[ $image_revision == "$revision" && $compose_sha =~ ^[0-9a-f]{64}$ ]]
-[[ $(docker image inspect "$image-keycloak:$revision" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}') == "$revision" ]]
+if [[ ! -f "$deployment/.native-active" ]]; then
+    [[ $(docker image inspect "$image-keycloak:$revision" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}') == "$revision" ]]
+fi
 printf '%s  %s\n' "$compose_sha" "$source_dir/compose.prod.yaml" | sha256sum --check --status
 
 install -m 0644 "$source_dir/compose.prod.yaml" "$release/compose.prod.yaml"
@@ -64,14 +68,26 @@ chmod 0644 "$release/realm.json"
 export IMAGE_TAG="$revision" IAM_POSTGRES_INIT="$release/postgres-init.sh" IAM_REALM_FILE="$release/realm.json"
 compose=(docker compose --project-name maggot-iam --env-file "$env_file" -f "$release/compose.prod.yaml")
 "${compose[@]}" config --quiet
-docker pull --quiet postgres:17
-"${compose[@]}" up --pull never --detach --wait --wait-timeout 220
+if [[ -f "$deployment/.native-active" ]]; then
+    # Authentication is owned by the dedicated native Compose project. Avoid
+    # restarting Postgres or bringing back Keycloak on a portal deployment.
+    [[ $(docker inspect -f '{{.State.Health.Status}}' maggot-native-identity-1) == healthy ]]
+    bash "$source_dir/deploy/update-native.sh" "$revision" "$source_dir" "$site"
+    previous=$(cat "$deployment/current")
+    if ! git --git-dir="$deployment/deploy.git" diff --quiet "$previous" "$revision" -- src web migrations sql Cargo.toml Cargo.lock Dockerfile compose.prod.yaml; then
+        "${compose[@]}" up --no-deps --pull never --detach --wait --wait-timeout 90 iam
+    fi
+else
+    docker pull --quiet postgres:17
+    "${compose[@]}" up --pull never --detach --wait --wait-timeout 220
+fi
 "${compose[@]}" exec -T iam curl -fsS http://127.0.0.1:3000/health/live
 "${compose[@]}" exec -T iam curl -fsS -H 'X-Forwarded-Proto: https' -H 'X-Forwarded-Port: 443' -H "X-Forwarded-Host: $site" \
     'http://maggot-iam-keycloak:8080/identity/realms/maggot-iam/.well-known/openid-configuration' \
     | jq -e --arg issuer "https://$site/identity/realms/maggot-iam" '.issuer == $issuer'
 
 for operation in optional-otp account-console account-directory device-sessions; do
+    [[ ! -f "$deployment/.native-active" ]] || break
     marker="$deployment/.realm-$operation-v1"
     if [[ -f $marker ]]; then
         continue

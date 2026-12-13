@@ -9,6 +9,11 @@ permissions:
   contents: read
 
 jobs:
+  native:
+    uses: ./.github/workflows/native-rehearsal.yml
+    permissions:
+      contents: read
+      packages: write
   test:
     runs-on: ubuntu-latest
     services:
@@ -30,7 +35,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && github.repository == 'Xiangrui2026/maggot-iam'
-    needs: test
+    needs: [test, native]
     runs-on: ubuntu-latest
     concurrency:
       group: production-images

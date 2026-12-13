@@ -1,6 +1,6 @@
 # Maggot IAM
 
-面向石库和其他项目的统一身份与权限系统。Rust/Axum 提供个人资料与头像、管理员后台、ABAC 权限 API 和审计。Keycloak 管理 OIDC 登录、注册、邮箱、密码和 TOTP。PostgreSQL 保存会话、资料、属性和授权规则。
+面向石库和其他项目的统一身份与权限系统。Rust/Axum 提供个人资料与头像、管理员后台、ABAC 权限 API 和审计。已迁移的生产环境由独立的 [Rust 身份服务](native-idp/README.md) 管理 OIDC 登录、注册、邮箱、密码和 TOTP。下文 Keycloak 启动方式用于兼容性测试和未迁移环境。PostgreSQL 保存会话、资料、属性和授权规则。
 
 ## 本地启动
 
