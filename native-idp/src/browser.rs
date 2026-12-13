@@ -10,11 +10,11 @@ pub struct Request {
     pub nonce: Option<String>,
     pub code_challenge: String,
     code_challenge_method: String,
-    prompt: Option<String>,
+    pub prompt: Option<String>,
     acr_values: Option<String>,
     claims: Option<String>,
     max_age: Option<u32>,
-    kc_action: Option<String>,
+    pub kc_action: Option<String>,
 }
 impl Request {
     fn strong(&self, p: &App) -> bool {
@@ -43,9 +43,14 @@ pub fn set(mut r: Response, key: &str, value: &str, age: i64) -> Response {
     r
 }
 pub fn page(title: &str, hidden: &str, fields: &str) -> Response {
-    Html(format!(r#"<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} · Maggot IAM</title>
- <style>body{{background:#f4f6fb;color:#15223b;font:16px system-ui;margin:10vh auto;padding:20px;max-width:390px}}form{{display:grid;gap:16px;background:white;padding:30px;border-radius:18px;box-shadow:0 10px 40px #23335a12}}input,button{{padding:12px;border-radius:8px;border:1px solid #ccd4df;font:inherit}}button{{background:#2345bc;color:white}}small{{color:#466096}}</style>
- <form method="post"><small>MAGGOT IAM</small><h2>{title}</h2>{hidden}{fields}<button>{title}</button></form></html>"#)).into_response()
+    ui::form(
+        title,
+        "",
+        &format!("{hidden}{fields}"),
+        title,
+        r#"<a href="/">返回账号中心</a>"#,
+        "",
+    )
 }
 async fn issue(p: &App, q: &Request, sid: Uuid) -> Result<Response> {
     let code = random();
@@ -111,193 +116,343 @@ pub async fn auth(
     if q.prompt.as_deref() == Some("none") {
         return Err(Error("login_required"));
     }
+
+    render(&p, &q, &Step::Password, now() + 300, "", "").await
+}
+
+#[derive(Serialize, Deserialize)]
+enum Step {
+    Password,
+    Otp(Proof),
+    Action(Proof, Option<String>),
+}
+#[derive(Serialize, Deserialize)]
+struct Proof {
+    sub: String,
+    fingerprint: String,
+    attempt_key: String,
+    trusted: bool,
+    accepted_step: Option<i64>,
+}
+#[derive(sqlx::FromRow)]
+struct Account {
+    sub: String,
+    password_hash: String,
+    otp: Option<Vec<u8>>,
+    require_otp: bool,
+    last_step: i64,
+}
+impl Account {
+    fn fingerprint(&self) -> String {
+        hash(
+            &json!([
+                self.sub,
+                self.password_hash,
+                self.otp,
+                self.require_otp,
+                self.last_step
+            ])
+            .to_string(),
+        )
+    }
+}
+
+async fn render(
+    p: &App,
+    q: &Request,
+    step: &Step,
+    deadline: i64,
+    error: &str,
+    username: &str,
+) -> Result<Response> {
     let flow = random();
     let binding = random();
-    let setup = if q.kc_action.as_deref() == Some("CONFIGURE_TOTP") {
-        let mut b = [0; 20];
-        OsRng.fill_bytes(&mut b);
-        Some(data_encoding::BASE32_NOPAD.encode(&b))
-    } else {
-        None
-    };
+    let age = deadline - now();
+    check(age > 0)?;
+    let previous = format!(r#"<a href="{}">返回登录</a>"#, ui::link(q, "login"));
+    let (title,desc,fields,submit,links)=match step{
+ Step::Password=>ui::first(q,!q.strong(p),username),
+ Step::Otp(_)=>("双因素验证","打开验证器应用，输入当前显示的 6 位动态码。".to_owned(),ui::pin("otp"),"验证并继续",previous),
+ Step::Action(_,Some(secret))=>("绑定验证器","在验证器应用中选择手动添加，输入下方密钥，再填入生成的动态码。".to_owned(),format!("<code>{secret}</code>{}",ui::pin("new_otp")),"确认绑定",previous),
+ Step::Action(_,None) if q.kc_action.as_deref()==Some("UPDATE_PASSWORD")=>("更改密码","请使用至少 12 位字符的新密码。".to_owned(),ui::pass("new_password","新密码",true),"保存新密码",previous),
+ Step::Action(_,None)=>("修改邮箱","输入要关联到当前账号的邮箱。".to_owned(),r#"<label>新邮箱<input name="email" type="email" autocomplete="email" placeholder="you@example.com" required></label>"#.to_owned(),"保存邮箱",previous)
+ };
+    // The client receives a random handle only. No password or verified identity is echoed.
+    let sealed = p.vault.seal(
+        &format!("flow/{flow}"),
+        &serde_json::to_vec(&(q, step)).map_err(|_| Error("server_error"))?,
+    )?;
     sqlx::query("INSERT INTO native_flows VALUES($1,$2,$3,$4)")
         .bind(hash(&flow))
         .bind(hash(&binding))
-        .bind(json!([
-            q,
-            setup
-                .as_ref()
-                .map(|v| p
-                    .vault
-                    .seal(&format!("flow/{flow}"), v.as_bytes())
-                    .map(|b| B64.encode(b)))
-                .transpose()?
-        ]))
-        .bind(now() + 300)
+        .bind(json!(B64.encode(sealed)))
+        .bind(deadline)
         .execute(&p.db)
         .await?;
-    let register = q.prompt.as_deref() == Some("create");
-    let mut fields = String::from(
-        r#"<input name="username" placeholder="用户名" autocomplete="username" required><input type="password" name="password" placeholder="密码（至少 12 位）" required>"#,
-    );
-    if register {
-        fields.push_str("<small>密码至少 12 位，姓名和双因素验证可以稍后设置。</small>");
+    let fields = format!(r#"<input type="hidden" name="flow" value="{flow}">{fields}"#);
+    let mut r = ui::form(title, &desc, &fields, submit, &links, error);
+    if !error.is_empty() {
+        *r.status_mut() = StatusCode::BAD_REQUEST;
     }
-    if !register {
-        fields.push_str(r#"<input name="otp" inputmode="numeric" autocomplete="one-time-code" placeholder="已开启双因素验证时填写动态码">"#);
-    }
-    let title = match q.kc_action.as_deref() {
-        Some("UPDATE_PASSWORD") => {
-            fields.push_str(r#"<input name="new_password" type="password" autocomplete="new-password" placeholder="新密码" required>"#);
-            "更改密码"
-        }
-        Some("UPDATE_EMAIL") => {
-            fields.push_str(r#"<input name="email" type="email" placeholder="新邮箱" required>"#);
-            "修改邮箱"
-        }
-        Some("CONFIGURE_TOTP") => {
-            fields.push_str(&format!(r#"<span>请在验证器中手动添加密钥</span><code>{}</code><input name="new_otp" placeholder="新验证器动态码" required>"#,setup.unwrap()));
-            "绑定验证器"
-        }
-        _ if register => "注册",
-        _ => "登录",
-    };
-    fields.push_str(r#"<label><input name="rememberMe" type="checkbox"> 信任此设备（5 天，未勾选为 30 分钟）</label>"#);
-    Ok(set(
-        page(
-            title,
-            &format!(r#"<input type="hidden" name="flow" value="{flow}">"#),
-            &fields,
-        ),
-        "native_flow",
-        &binding,
-        300,
-    ))
+    Ok(set(r, "native_flow", &binding, age))
 }
-#[derive(Deserialize)]
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct Login {
     flow: String,
     username: String,
     password: String,
-    otp: Option<String>,
-    new_password: Option<String>,
-    email: Option<String>,
-    new_otp: Option<String>,
+    otp: String,
+    new_password: String,
+    email: String,
+    new_otp: String,
     #[serde(rename = "rememberMe")]
     trusted: Option<String>,
 }
+
 pub async fn login(State(p): State<App>, h: HeaderMap, Form(f): Form<Login>) -> Response {
     match authenticate(p, h, f).await {
-        Ok(response) => response,
+        Ok(r) => r,
         Err(error) => {
             let message = match error.0 {
-                "slow_down" => "请求过于频繁，请稍后再试。",
+                "slow_down" => "操作过于频繁，请稍后再试。",
                 "server_error" => "暂时无法完成登录，请稍后再试。",
-                "interaction_required" => "请先在 IAM 账号中心完成双因素验证设置。",
-                _ => "请检查用户名、密码和动态码。若验证码已经用过，请等待下一组。",
+                "interaction_required" => "请先在账号中心完成双因素验证设置。",
+                _ => "登录请求已过期或已使用，请从原应用重新登录。",
             };
-            let status = error.into_response().status();
-            (status, Html(format!(r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>登录未完成 · Maggot IAM</title><main style="font:16px system-ui;max-width:380px;margin:15vh auto;padding:24px"><h2>登录未完成</h2><p>{message}</p><p>请从原应用重新发起登录。</p><a href="/">返回 IAM 账号中心</a></main>"#))).into_response()
+            let mut r = ui::shell(
+                "登录未完成",
+                message,
+                r#"<p class="switch"><a href="/login">重新登录 IAM</a></p>"#,
+            );
+            *r.status_mut() = error.into_response().status();
+            r
         }
     }
 }
+async fn resume(p: &App, proof: &Proof) -> Result<Account> {
+    let account:Account=sqlx::query_as("SELECT sub,password_hash,otp,require_otp,last_step FROM native_users WHERE enabled AND sub=$1").bind(&proof.sub).fetch_optional(&p.db).await?.ok_or(Error("invalid_request"))?;
+    check(equal(&account.fingerprint(), &proof.fingerprint))?;
+    Ok(account)
+}
 async fn authenticate(p: App, h: HeaderMap, f: Login) -> Result<Response> {
     check(h.get("origin").and_then(|s| s.to_str().ok()) == p.issuer.strip_suffix(REALM))?;
-    let raw: Value = sqlx::query_scalar(
-        "DELETE FROM native_flows WHERE hash=$1 AND binding=$2 AND deadline>$3 RETURNING data",
-    )
-    .bind(hash(&f.flow))
-    .bind(hash(&cookie(&h, "native_flow")))
-    .bind(now())
-    .fetch_optional(&p.db)
-    .await?
-    .ok_or(Error("invalid_request"))?;
-    let (q, setup): (Request, Option<String>) =
-        serde_json::from_value(raw).map_err(|_| Error("invalid_request"))?;
-    check(!f.username.is_empty() && f.username.len() <= 255)?;
-    let attempt_key = format!("login:{}", f.username.to_lowercase());
-    throttle(&p, &attempt_key, 5).await?;
-    throttle(&p, "all-logins", 60).await?;
+    let (data,deadline):(Value,i64)=sqlx::query_as("DELETE FROM native_flows WHERE hash=$1 AND binding=$2 AND deadline>$3 RETURNING data,deadline")
+ .bind(hash(&f.flow)).bind(hash(&cookie(&h,"native_flow"))).bind(now()).fetch_optional(&p.db).await?.ok_or(Error("invalid_request"))?;
+    let bytes = B64
+        .decode(data.as_str().ok_or(Error("invalid_request"))?)
+        .map_err(|_| Error("invalid_request"))?;
+    let (mut q, stage): (Request, Step) =
+        serde_json::from_slice(&p.vault.open(&format!("flow/{}", f.flow), &bytes)?)
+            .map_err(|_| Error("invalid_request"))?;
+    check(
+        p.clients
+            .get(&q.client_id)
+            .is_some_and(|c| c.redirects.contains(&q.redirect_uri)),
+    )?;
     let register = q.prompt.as_deref() == Some("create");
-    let denied = Error("access_denied");
-    let (sub, old, key, required): (String, Option<String>, Option<Vec<u8>>, bool) = if register {
-        check(
-            q.kc_action.is_none()
-                && !q.strong(&p)
-                && f.username
+    let (account, proof, action) = match stage {
+        Step::Password => {
+            check(!f.username.is_empty() && f.username.len() <= 255)?;
+            let attempt_key = format!("login:{}", f.username.to_lowercase());
+            throttle(&p, &attempt_key, 5).await?;
+            throttle(&p, "all-logins", 60).await?;
+            let account = if register {
+                check(q.kc_action.is_none() && !q.strong(&p))?;
+                if !f
+                    .username
                     .chars()
-                    .all(|c| c.is_alphanumeric() || "-_.".contains(c)),
-        )?;
-        (Uuid::new_v4().to_string(), None, None, false)
-    } else {
-        sqlx::query_as("SELECT sub,password_hash,otp,require_otp FROM native_users WHERE enabled AND (lower(username)=lower($1) OR lower(email)=lower($1))").bind(&f.username).fetch_optional(&p.db).await?.ok_or(denied)?
-    };
-    let verified = password(&p, f.password, old).await?;
-    let step = now() / 30;
-    if let Some(k) = &key {
-        if !equal(
-            &otp(&p.vault.open(&sub, k)?, step),
-            f.otp.as_deref().unwrap_or(""),
-        ) {
-            return Err(Error("access_denied"));
-        }
-    } else if q.strong(&p) || required {
-        if !required {
-            return Err(Error("access_denied"));
-        }
-        if q.kc_action.as_deref() != Some("CONFIGURE_TOTP") {
-            if q.client_id != "maggot-web" {
-                return Err(Error("interaction_required"));
+                    .all(|c| c.is_alphanumeric() || "-_.".contains(c))
+                {
+                    return render(
+                        &p,
+                        &q,
+                        &Step::Password,
+                        deadline,
+                        "用户名只能包含文字、数字、短横线、下划线和点。",
+                        &f.username,
+                    )
+                    .await;
+                }
+                if f.password.chars().count() < 12 {
+                    return render(
+                        &p,
+                        &q,
+                        &Step::Password,
+                        deadline,
+                        "密码至少需要 12 位字符。",
+                        &f.username,
+                    )
+                    .await;
+                }
+                Account {
+                    sub: Uuid::new_v4().to_string(),
+                    password_hash: password(&p, f.password, None).await?,
+                    otp: None,
+                    require_otp: false,
+                    last_step: -1,
+                }
+            } else {
+                let row:Option<Account>=sqlx::query_as("SELECT sub,password_hash,otp,require_otp,last_step FROM native_users WHERE enabled AND (lower(username)=lower($1) OR lower(email)=lower($1))").bind(&f.username).fetch_optional(&p.db).await?;
+                let denied = "账号或密码不正确，请重新输入。";
+                let Some(row) = row else {
+                    return render(&p, &q, &Step::Password, deadline, denied, &f.username).await;
+                };
+                match password(&p, f.password, Some(row.password_hash.clone())).await {
+                    Ok(_) => {}
+                    Err(Error("access_denied")) => {
+                        return render(&p, &q, &Step::Password, deadline, denied, &f.username)
+                            .await;
+                    }
+                    Err(e) => return Err(e),
+                }
+                row
+            };
+            let proof = Proof {
+                sub: account.sub.clone(),
+                fingerprint: account.fingerprint(),
+                attempt_key,
+                trusted: f.trusted.is_some(),
+                accepted_step: None,
+            };
+            if account.otp.is_some() {
+                return render(&p, &q, &Step::Otp(proof), deadline, "", "").await;
             }
-            let mut enrollment = q;
-            enrollment.kc_action = Some("CONFIGURE_TOTP".into());
-            return auth(State(p), h, Query(enrollment)).await;
+            if q.strong(&p) || account.require_otp {
+                if !account.require_otp || q.client_id != "maggot-web" {
+                    return Err(Error("interaction_required"));
+                }
+                q.kc_action = Some("CONFIGURE_TOTP".into());
+            }
+            (account, proof, None)
         }
+        Step::Otp(mut proof) => {
+            let account = resume(&p, &proof).await?;
+            throttle(&p, &format!("otp:{}", account.sub), 5).await?;
+            let k = account.otp.as_ref().ok_or(Error("invalid_request"))?;
+            let step = now() / 30;
+            if account.last_step >= step
+                || !equal(&otp(&p.vault.open(&account.sub, k)?, step), f.otp.trim())
+            {
+                return render(
+                    &p,
+                    &q,
+                    &Step::Otp(proof),
+                    deadline,
+                    "动态码不正确或已使用，请输入最新的动态码。",
+                    "",
+                )
+                .await;
+            }
+            proof.accepted_step = Some(step);
+            (account, proof, None)
+        }
+        Step::Action(proof, setup) => {
+            let account = resume(&p, &proof).await?;
+            check(
+                q.kc_action.is_some() && (account.otp.is_none() || proof.accepted_step.is_some()),
+            )?;
+            (account, proof, Some(setup))
+        }
+    };
+    if let Some(kind) = q.kc_action.as_deref()
+        && action.is_none()
+    {
+        let setup = if kind == "CONFIGURE_TOTP" {
+            let mut b = [0; 20];
+            OsRng.fill_bytes(&mut b);
+            Some(data_encoding::BASE32_NOPAD.encode(&b))
+        } else {
+            None
+        };
+        return render(&p, &q, &Step::Action(proof, setup), deadline, "", "").await;
     }
+    let Account {
+        sub,
+        password_hash: verified,
+        otp: key,
+        require_otp,
+        last_step,
+    } = account;
+    let trusted = proof.trusted;
+    let mut step = proof.accepted_step.unwrap_or(-1);
     let mut updated = verified.clone();
     let mut email = None;
     let mut secret = key.clone();
     match q.kc_action.as_deref() {
         Some("UPDATE_PASSWORD") => {
-            updated = password(&p, f.new_password.unwrap_or_default(), None).await?
+            if f.new_password.chars().count() < 12 {
+                return render(
+                    &p,
+                    &q,
+                    &Step::Action(proof, None),
+                    deadline,
+                    "新密码至少需要 12 位字符。",
+                    "",
+                )
+                .await;
+            }
+            updated = password(&p, f.new_password, None).await?
         }
         Some("UPDATE_EMAIL") => {
-            let v = f.email.unwrap_or_default();
-            check(
-                v.len() <= 254
-                    && !v.chars().any(char::is_whitespace)
-                    && v.split_once('@')
-                        .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@')),
-            )?;
+            let v = f.email;
+            if !(v.len() <= 254
+                && !v.chars().any(char::is_whitespace)
+                && v.split_once('@')
+                    .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@')))
+            {
+                return render(
+                    &p,
+                    &q,
+                    &Step::Action(proof, None),
+                    deadline,
+                    "请输入有效的邮箱地址。",
+                    "",
+                )
+                .await;
+            }
             email = Some(v)
         }
         Some("CONFIGURE_TOTP") => {
+            let setup = action.flatten().ok_or(Error("invalid_request"))?;
             let k = data_encoding::BASE32_NOPAD
-                .decode(
-                    &p.vault.open(
-                        &format!("flow/{}", f.flow),
-                        &B64.decode(setup.unwrap_or_default())
-                            .map_err(|_| Error("invalid_request"))?,
-                    )?,
-                )
+                .decode(setup.as_bytes())
                 .map_err(|_| Error("invalid_request"))?;
-            check(k.len() == 20 && equal(&otp(&k, step), f.new_otp.as_deref().unwrap_or("")))?;
-            secret = Some(p.vault.seal(&sub, &k)?)
+            throttle(&p, &format!("setup:{sub}"), 5).await?;
+            step = now() / 30;
+            if !equal(&otp(&k, step), f.new_otp.trim()) {
+                return render(
+                    &p,
+                    &q,
+                    &Step::Action(proof, Some(setup)),
+                    deadline,
+                    "动态码不正确，请检查密钥与设备时间。",
+                    "",
+                )
+                .await;
+            }
+            secret = Some(p.vault.seal(&sub, &k)?);
         }
-        _ => {}
+        None => {}
+        _ => return Err(Error("invalid_request")),
     }
+    check(deadline > now())?;
+    let attempt_key = proof.attempt_key;
     let mut tx = p.db.begin().await?;
     if register {
-        sqlx::query("INSERT INTO native_users(sub,username,password_hash) VALUES($1,$2,$3)")
+        if sqlx::query("INSERT INTO native_users(sub,username,password_hash) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
             .bind(&sub)
             .bind(&f.username)
             .bind(verified)
             .execute(&mut *tx)
-            .await
-            .map_err(|_| Error("access_denied"))?;
+            .await?.rows_affected()==0{
+            tx.rollback().await?;
+            return render(&p,&q,&Step::Password,deadline,"此用户名无法使用，请换一个或直接登录。",&f.username).await
+        }
     } else {
-        let count=sqlx::query("UPDATE native_users SET password_hash=$2,email=coalesce($3,email),verified=CASE WHEN $3 IS NULL THEN verified ELSE false END,otp=$4,last_step=CASE WHEN $4 IS NULL THEN -1 ELSE $5 END WHERE sub=$1 AND enabled AND password_hash=$6 AND otp IS NOT DISTINCT FROM $7 AND last_step<$5")
- .bind(&sub).bind(updated).bind(email).bind(secret).bind(step).bind(verified).bind(&key).execute(&mut *tx).await?.rows_affected();
+        let count=sqlx::query("UPDATE native_users SET password_hash=$2,email=coalesce($3,email),verified=CASE WHEN $3 IS NULL THEN verified ELSE false END,otp=$4,last_step=CASE WHEN $4 IS NULL THEN -1 ELSE $5 END WHERE sub=$1 AND enabled AND password_hash=$6 AND otp IS NOT DISTINCT FROM $7 AND last_step=$8 AND require_otp=$9 AND ($4 IS NULL OR last_step<$5)")
+ .bind(&sub).bind(updated).bind(email).bind(secret).bind(step).bind(verified).bind(&key).bind(last_step).bind(require_otp).execute(&mut *tx).await?.rows_affected();
         check(count == 1)?;
         if q.kc_action.is_some() {
             sqlx::query("DELETE FROM native_sessions WHERE sub=$1")
@@ -308,7 +463,7 @@ async fn authenticate(p: App, h: HeaderMap, f: Login) -> Result<Response> {
     }
     let sid = Uuid::new_v4();
     let token = random();
-    let age = if f.trusted.is_some() { 432000i64 } else { 1800 };
+    let age = if trusted { 432000i64 } else { 1800 };
     let start = now();
     sqlx::query("INSERT INTO native_sessions VALUES($1,$2,$3,$4,$5,$6)")
         .bind(hash(&token))
@@ -330,6 +485,12 @@ async fn authenticate(p: App, h: HeaderMap, f: Login) -> Result<Response> {
         .bind(hash(&attempt_key))
         .execute(&mut *tx)
         .await?;
+    if key.is_some() {
+        sqlx::query("DELETE FROM native_limits WHERE name=$1")
+            .bind(hash(&format!("otp:{sub}")))
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(set(
         set(issue(&p, &q, sid).await?, "native_sso", &token, age),

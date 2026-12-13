@@ -34,6 +34,7 @@ mod logout;
 #[cfg(test)]
 mod tests;
 mod tokens;
+mod ui;
 mod vault;
 
 const REALM: &str = "/identity/realms/maggot-iam";
@@ -220,12 +221,9 @@ async fn secure_headers(mut r: Response) -> Response {
     let h = r.headers_mut();
     h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     h.insert("referrer-policy", "same-origin".parse().unwrap());
-    h.insert(
-        "content-security-policy",
-        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
-            .parse()
-            .unwrap(),
-    );
+    let script = STANDARD.encode(Sha256::digest(ui::SCRIPT.replace("\r\n", "\n").as_bytes()));
+    h.insert("content-security-policy",format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{script}'; frame-ancestors 'none'; base-uri 'none'").parse().unwrap());
+
     r
 }
 async fn discovery(State(p): State<App>) -> Json<Value> {

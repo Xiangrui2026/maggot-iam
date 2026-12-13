@@ -91,6 +91,17 @@ async fn browser_and_service(db: PgPool) {
             .unwrap()
             .to_owned();
         let html = r.text().await.unwrap();
+        assert!(!html.contains("name=\"otp\""));
+        assert!(html.contains(if prompt == "login" {
+            "立即注册"
+        } else {
+            "返回登录"
+        }));
+        assert!(
+            html.contains("code_challenge=")
+                && html.contains("state=opaque")
+                && html.contains("nonce=expected")
+        );
         let flow = html
             .split("name=\"flow\" value=\"")
             .nth(1)
@@ -321,6 +332,64 @@ async fn browser_and_service(db: PgPool) {
             .await
             .unwrap(),
         "2"
+    );
+    sqlx::query("UPDATE native_users SET last_step=-1 WHERE username='pending'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let first = start(&elevated).send().await.unwrap();
+    let csrf = cookie(&first);
+    let html = first.text().await.unwrap();
+    assert!(!html.contains("name=\"otp\""));
+    let second = submit_flow(csrf, parse(&html), String::new())
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    assert!(!second.headers().contains_key("location"));
+    let binding = cookie(&second);
+    let body = second.text().await.unwrap();
+    assert!(body.contains("name=\"otp\"") && !body.contains("name=\"password\""));
+    let finish = |cookie: String, flow: String, otp: String| {
+        http.post(format!("{base}/auth"))
+            .header("origin", &origin)
+            .header("cookie", cookie)
+            .form(&json!({"flow":flow,"otp":otp}))
+            .send()
+    };
+    assert_eq!(
+        finish("wrong=1".into(), parse(&body), "111111".into())
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let retry = finish(binding.clone(), parse(&body), "wrong".into())
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), 400);
+    let new_binding = cookie(&retry);
+    let retry_body = retry.text().await.unwrap();
+    assert!(retry_body.contains("动态码不正确"));
+    assert_eq!(
+        finish(binding, parse(&body), credentials::otp(&secret, now() / 30))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let ok = finish(
+        new_binding,
+        parse(&retry_body),
+        credentials::otp(&secret, now() / 30),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.status(), 303);
+    assert!(
+        ok.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=1800")
     );
     server.abort();
 }
